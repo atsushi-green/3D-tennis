@@ -4298,11 +4298,12 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       'and covers more court');
     ok(ex.CPU_REFLEX_REACH / hard.CPU_REFLEX_REACH <= ex.CPU_REACH / hard.CPU_REACH,
       'with the reflex range raised no faster than the normal one (hard\'s rule: leave net winners possible)');
-    ok(ex.SPECIALS === true && ex.SPECIAL_ALL_MOVES === true,
-      'extreme turns on the AI specials, all of them');
+    ok(ex.SPECIALS === true && ex.SPECIAL_SIGNATURE === true && ex.SPECIAL_WITHOUT_PLAYER === true,
+      'extreme turns on the AI specials: each player\'s own moves, even when you equip none');
     ok(ex.SPECIAL_USES > hard.SPECIAL_USES && ex.SPECIAL_CHANCE > hard.SPECIAL_CHANCE,
       `and lets the AI use each one several times a game: ${ex.SPECIAL_USES}x at ${ex.SPECIAL_CHANCE}`);
-    ok(hard.SPECIAL_ALL_MOVES === false && hard.SPECIAL_USES === R.config.SPECIAL.USES_PER_GAME,
+    ok(hard.SPECIAL_SIGNATURE === false && hard.SPECIAL_WITHOUT_PLAYER === false
+      && hard.SPECIAL_USES === R.config.SPECIAL.USES_PER_GAME,
       'while hard keeps the seven-move, once-per-game budget it always had');
   }
 
@@ -6474,6 +6475,9 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   // ネットを越すために飛翔時間が伸び、平均 89km/h のままだった。
   {
     applyCpuLevel('extreme');
+    // 見たいのは技の乗らない素の強打なので、AI の持ち技は外しておく（Extreme は自分が技を
+    // 選んでいなくても持ち技を使う＝既定の選手の鷹の目・ドライブボレーが強打の場面を拾う）
+    R.config.SPECIAL_SIGNATURES.cpu.splice(0, Infinity);
     const input = { moveX: 0, moveZ: 0, lob: false };
     const g = new R.Game({ input, hooks: noHooks });
     g.start();
@@ -6528,6 +6532,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       `the CPU's smashes on loopy balls are hard too: ${smashKmh.toFixed(0)} km/h over ${smashes.length}`);
   }
   applyCpuLevel('normal');
+  R.config.applySpinPref('cpu', R.config.CHARACTER_DEFAULT);
 }
 
 // --- 強打のコース：相手のいる位置から離れたところへ（真ん中に戻った相手の正面に来ない） ---
@@ -7005,6 +7010,34 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   const deep = shoot({ x: 0, z: HALF_L });
   ok(deep.g.lastShotBy.you === 'スピンショット', 'vs a baseliner an uncharged topspin stays a spin shot');
   ok(heightAt(deep.ball, foe.z) > 1.2, 'and that ordinary topspin would sail past a net player at chest height');
+  // ネットへ詰めてくる途中（cpuNetRush）の cpu は、まだ FOE_Z より後ろにいてもディップの相手になる
+  // （ユーザー報告「ベースラインから打つディップが初めから浮いていて、スマッシュで叩かれる」：
+  // 打つ瞬間はまだ後ろにいるので、ふつうの溜めなしトップスピン＝頂点 4.7m の山なりになっていた）
+  {
+    const origRandom = Math.random;
+    Math.random = () => 0.5;
+    try {
+      const g = new R.Game({ input: fakeInput, hooks: noHooks });
+      g.start(false);
+      Object.assign(g, { phase: 'rally', serveInFlight: false, wind: 0, cpuNetRush: true });
+      g.you.x = 0; g.you.z = -HALF_L;
+      Object.assign(g.cpu, { x: 0.3, z: DIP.FOE_Z + 3 });
+      Object.assign(g.ball, { x: 0, y: 0.9, z: -HALF_L + 0.3, live: true, bounces: 1, last: 'cpu', wind: 0 });
+      g.you.chargeSpin = 'top'; g.you.swingCharge = 0; g.you.chargeStroke = 'forehand';
+      g.hit('you');
+      ok(g.lastShotBy.you === 'ディップ', `a CPU still rushing in is a dip target, got ${g.lastShotBy.you}`);
+      let smashed = false;
+      for (let i = 0; i < 240 && g.ball.last === 'you' && g.phase === 'rally'; i++) {
+        g.update(1 / 60);
+        if (g.ball.last === 'cpu') smashed = g.cpu.stroke === 'smash';
+      }
+      ok(!smashed, 'and the rushing CPU cannot smash it');
+      g.cpuNetRush = false;
+      ok(g.dipTarget() === null, 'a CPU that is not coming in stays out of dip range');
+    } finally {
+      Math.random = origRandom;
+    }
+  }
   // ←→ は相手の正面からずらす
   const right = predictLanding((({ ball: b }) => ({ ...b, px: b.x, py: b.y, pz: b.z }))(shoot(foe, { moveX: 1 })));
   // 画面の → は世界座標では -x（INPUT_X_TO_WORLD）。ずれる向きではなく量を見る
@@ -9911,7 +9944,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
         }
         return seen.join(',');
       };
-      ok(rally(ALL).aiMoves().indexOf('rising') !== -1, 'hard gives the AI the rising shot');
+      ok(rally(ALL).aiMoves('cpu').indexOf('rising') !== -1, 'hard gives the AI the rising shot');
       ok(aiPicks(aiScene()) === 'rising', `the AI takes the ball on the rise, got ${aiPicks(aiScene())}`);
       ok(aiPicks(aiScene({ since: RISING.MAX_SINCE + 0.1 })) === '', 'but not a ball that has been up a while');
       ok(aiPicks(aiScene({ vy: -1 })) === '', 'nor one that is dropping');
@@ -10309,9 +10342,15 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     {
       const { PLAYER } = R.config;
       /** 難易度 extreme の状態でひとつ確かめて、必ず normal へ戻す */
+      // 技そのものの動きを確かめるため、AI 3人の持ち技は全10種にしておく（選手ごとの持ち技は下で別に見る）
+      const AI_SLOTS = ['cpu', 'cpuMate', 'youMate'];
       const onExtreme = (fn) => {
         applyCpuLevel('extreme');
-        try { fn(); } finally { applyCpuLevel('normal'); }
+        AI_SLOTS.forEach((who) => R.config.SPECIAL_SIGNATURES[who].splice(0, Infinity, ...SP.AI.MOVES_ALL));
+        try { fn(); } finally {
+          applyCpuLevel('normal');
+          AI_SLOTS.forEach((who) => R.config.applySpinPref(who, R.config.CHARACTER_DEFAULT));
+        }
       };
       /** cpu 側へ向かってくる球のある、ラリー中のゲーム（ball.age は反応済みの値にしておく） */
       const cpuRally = () => {
@@ -10325,18 +10364,17 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       // 技の一覧と回数：extreme は全9種、hard は守備範囲を広げない7種
       onExtreme(() => {
         const g = rally(ALL);
-        ok(g.aiMoves().length === R.config.SPECIAL_MOVES.length,
-          `extreme gives the AI every move, got ${g.aiMoves().join(',')}`);
-        ok(g.aiMoves().indexOf('shukuchi') !== -1 && g.aiMoves().indexOf('divingVolley') !== -1,
+        ok(g.aiMoves('cpu').length === R.config.SPECIAL_MOVES.length,
+          `the champion's signature is every move, got ${g.aiMoves('cpu').join(',')}`);
+        ok(g.aiMoves('cpu').indexOf('shukuchi') !== -1 && g.aiMoves('cpu').indexOf('divingVolley') !== -1,
           'including the two that hard withholds (the dash and the diving volley)');
         ok(CPU.SPECIAL_USES > SP.USES_PER_GAME,
           `and more than one use of each per game, got ${CPU.SPECIAL_USES}`);
-        ok(g.aiMoves().every((m) => g.usesLeft(m, 'cpu') === CPU.SPECIAL_USES),
+        ok(g.aiMoves('cpu').every((m) => g.usesLeft(m, 'cpu') === CPU.SPECIAL_USES),
           `every move starts with that budget, got ${JSON.stringify(g.cpu.specialUses)}`);
       });
       // 選び直したら前の難易度の持ち分は残らない（extreme → hard で縮地が使えたままにならない）
-      {
-        applyCpuLevel('extreme');
+      onExtreme(() => {
         const g = rally(ALL);
         applyCpuLevel('hard');
         g.refreshSpecials();
@@ -10344,7 +10382,53 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
           `switching back to hard takes the extra moves away, got ${JSON.stringify(g.cpu.specialUses)}`);
         ok(g.usesLeft('hawkEye', 'cpu') === SP.USES_PER_GAME,
           'and puts the remaining ones back on the hard budget');
-        applyCpuLevel('normal');
+      });
+
+      // 選手ごとの持ち技（要望: extreme のとき CPU 選手ごとに必殺技を割り当て、選手を選べば自動で決まる）
+      {
+        const { CHARACTERS, SPECIAL_SIGNATURES, applyCharacter, applySpinPref, CHARACTER_DEFAULT } = R.config;
+        CHARACTERS.forEach((c) => {
+          ok(Array.isArray(c.specials) && c.specials.length > 0
+            && c.specials.every((m) => SP.AI.MOVES_ALL.indexOf(m) !== -1),
+          `${c.key} has a signature made of real moves, got ${c.specials}`);
+        });
+        const champ = CHARACTERS.find((c) => c.champion);
+        ok(champ.specials.length === SP.AI.MOVES_ALL.length, 'the champion carries every move');
+        ok(CHARACTERS.filter((c) => !c.champion).every((c) => c.specials.length < SP.AI.MOVES_ALL.length),
+          'everyone else carries only some of them');
+        ok(SPECIAL_SIGNATURES.cpu.join() === SP.AI.MOVES_ALL.filter((m) => CHARACTERS[0].specials.indexOf(m) !== -1).join(),
+          `the default player's signature is set from the start, got ${SPECIAL_SIGNATURES.cpu}`);
+
+        applyCpuLevel('extreme');
+        try {
+          const speedster = CHARACTERS.find((c) => c.key === 'speedster');
+          const big = CHARACTERS.find((c) => c.key === 'bigServer');
+          applyCharacter('cpu', speedster.key);
+          applyCharacter('cpuMate', big.key);
+          const g = rally([]); // 自分は技を1つも選んでいない
+          ok(g.aiSpecialsOn(), 'on extreme the AI uses its moves even when you equip none');
+          ok(g.aiMoves('cpu').join() === SP.AI.MOVES_ALL.filter((m) => speedster.specials.indexOf(m) !== -1).join(),
+            `picking a player sets its moves in priority order, got ${g.aiMoves('cpu')}`);
+          ok(g.aiMoves('cpuMate').join() !== g.aiMoves('cpu').join(), 'each slot keeps its own player\'s moves');
+          ok(SP.AI.MOVES_ALL.every((m) => (g.usesLeft(m, 'cpu') > 0) === (speedster.specials.indexOf(m) !== -1)),
+            `only those moves get a budget, got ${JSON.stringify(g.cpu.specialUses)}`);
+          // 持っていない技は条件がそろっても出ない（ビッグサーバーは縮地を持たない）
+          const bigOnCpu = rally([]);
+          applyCharacter('cpu', big.key);
+          bigOnCpu.refreshSpecials();
+          ok(bigOnCpu.usesLeft('shukuchi', 'cpu') === 0 && bigOnCpu.usesLeft('dunkSmash', 'cpu') === CPU.SPECIAL_USES,
+            `a player without the dash never gets one, got ${JSON.stringify(bigOnCpu.cpu.specialUses)}`);
+          // カスタムはもとにした選手の持ち技を引き継ぐ（main.js はカスタムでも applySpinPref で揃える）
+          applySpinPref('cpu', speedster.key);
+          ok(SPECIAL_SIGNATURES.cpu.indexOf('shukuchi') !== -1, 'a custom player keeps its base player\'s moves');
+          applyCpuLevel('hard');
+          const hardGame = rally([]);
+          ok(!hardGame.aiSpecialsOn() && hardGame.aiMoves('cpu') === SP.AI.MOVES,
+            'hard is unchanged: shared moves, and none unless you equip some');
+        } finally {
+          applyCpuLevel('normal');
+          ['cpu', 'cpuMate'].forEach((who) => applyCharacter(who, CHARACTER_DEFAULT));
+        }
       }
 
       // 飛びつきボレー：普通のリーチでは届かないノーバウンドに手が届く（その代わり硬直が長い）
@@ -10537,7 +10621,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
           if (g.phase === 'serve' && g.server === 'you') tap(g);
           if (g.phase === 'rally' && i % 6 === 0) tap(g);
           g.update(1 / 60);
-          g.aiMoves().forEach((m) => {
+          g.aiMoves('cpu').forEach((m) => {
             minUses = Math.min(minUses, g.usesLeft(m, 'cpu'));
             maxUses = Math.max(maxUses, g.usesLeft(m, 'cpu'));
           });
@@ -11195,6 +11279,8 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     return { g, leaptBeforeHit, airborneAtHit };
   };
   applyCpuLevel('extreme');
+  // ジャックナイフを持ち技にしていない既定の選手でも確かめられるよう、全10種を持たせておく
+  R.config.SPECIAL_SIGNATURES.cpu.splice(0, Infinity, ...SP.AI.MOVES_ALL);
   try {
     const jack = highToBackhand(true);
     ok(jack.g.cpu.stroke === 'jackknife', `precondition: the AI jackknifes this ball, got ${jack.g.cpu.stroke}`);
@@ -11208,6 +11294,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       `without the roll the AI neither jumps nor jackknifes, got ${plain.g.cpu.stroke}`);
   } finally {
     applyCpuLevel('normal');
+    R.config.applySpinPref('cpu', R.config.CHARACTER_DEFAULT);
   }
 }
 

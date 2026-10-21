@@ -6,7 +6,7 @@
   'use strict';
 
   const {
-    ATTRS, SPIN_PREFS, AUDIO, BOUNDS, CHANGEOVER, CHARGE, COURT, CPU, DOUBLES, DIP, DROP, EMOTION, FINALE, FOOTSTEP, FX, HALF_L, HALF_W,
+    ATTRS, SPIN_PREFS, SPECIAL_SIGNATURES, AUDIO, BOUNDS, CHANGEOVER, CHARGE, COURT, CPU, DOUBLES, DIP, DROP, EMOTION, FINALE, FOOTSTEP, FX, HALF_L, HALF_W,
     HIGHLIGHT, LINE_CALL, MATCH_POINT,
     NET, OFFICIALS, PHYSICS, PLAYER, PRACTICE, RAIN, RETURN, RULES, SERVE, SHOT, SMASH_HINT, SPECIAL, SPECIAL_MOVES, STAMINA, SWING,
     SPECTATORS, SPIN, STANDS, TIMING, TIMING_AIM, TRAIL, VOLLEY, WIND, shotSkill,
@@ -864,7 +864,7 @@
         // dash＝縮地で跳ぶ前の位置（表示専用の残像。人間の you.dash と同じもの）、
         // diveVolley＝この1打は飛びつきボレーだ、という旗（swingAiAt が立て hit が下ろす）、
         // dive＝その打つ前の飛び込み（人間の you.dive と同じもの）。
-        // どれも Extreme でだけ立つ（SPECIAL.AI.MOVES_ALL）。
+        // どれも Extreme で、その技を持ち技にしている選手にだけ立つ（config.SPECIAL_SIGNATURES）。
         dash: null, diveVolley: false, dive: null,
         // 振りかぶりの深さ（表示専用。人間の chargeFrac / swingCharge と同じ意味）。AI には
         // 溜めのキーが無いので、チャンスボールを叩きにいく度合い（chanceAttack）を入れる：
@@ -1637,13 +1637,15 @@
     }
 
     /**
-     * いまの難易度で AI が使える技の一覧（＝回数を配る対象でもある）。
-     * Hard は守備範囲を広げない8種（SPECIAL.AI.MOVES）、Extreme は飛びつきボレー・縮地を
-     * 含む全10種（MOVES_ALL）。どちらを使うかは難易度プリセットの CPU.SPECIAL_ALL_MOVES。
+     * いまの難易度でその AI が使える技の一覧（＝回数を配る対象でもある。並び＝優先度）。
+     * Hard はみな同じ、守備範囲を広げない8種（SPECIAL.AI.MOVES）。Extreme は選んだ選手の
+     * 持ち技（config.SPECIAL_SIGNATURES。飛びつきボレー・縮地も入りうる）。どちらを使うかは
+     * 難易度プリセットの CPU.SPECIAL_SIGNATURE。
+     * @param {string} who cpu / cpuMate / youMate
      * @returns {string[]}
      */
-    aiMoves() {
-      return CPU.SPECIAL_ALL_MOVES ? SPECIAL.AI.MOVES_ALL : SPECIAL.AI.MOVES;
+    aiMoves(who) {
+      return CPU.SPECIAL_SIGNATURE ? SPECIAL_SIGNATURES[who] : SPECIAL.AI.MOVES;
     }
 
     /**
@@ -1669,7 +1671,7 @@
       }
       // 飛びつきボレー・縮地（Extreme のみ）は AI_SPECIAL_MATCH を持たない＝ここでは拾われない。
       // どちらも「当たる瞬間」より前に決まる技なので、それぞれ swingAiAt() / tryAiDash() が持つ。
-      const found = this.aiMoves().find((move) => !LEAP_MOVES.has(move) && AI_SPECIAL_MATCH[move]
+      const found = this.aiMoves(who).find((move) => !LEAP_MOVES.has(move) && AI_SPECIAL_MATCH[move]
         && this.usesLeft(move, who) > 0
         && AI_SPECIAL_MATCH[move](this, ctx));
       if (!found) return null;
@@ -1684,20 +1686,21 @@
      */
     pickAiServeSpecial(who) {
       if (!this.aiSpecialsOn()) return null;
-      if (this.aiMoves().indexOf('kickServe') === -1) return null;
+      if (this.aiMoves(who).indexOf('kickServe') === -1) return null;
       if (this.usesLeft('kickServe', who) <= 0) return null;
       return Math.random() < CPU.SPECIAL_CHANCE ? 'kickServe' : null;
     }
 
     /**
-     * AI が必殺技を使える状態か。難易度 Hard（CPU.SPECIALS）が前提で、既定ではさらに
+     * AI が必殺技を使える状態か。難易度 Hard（CPU.SPECIALS）が前提で、Hard ではさらに
      * 「人間が技を1つ以上選んでいること」も要る（スタート画面で何も選ばなければ
      * 従来とまったく同じゲーム、という約束を壊さないため。SPECIAL.AI 参照）。
+     * Extreme（CPU.SPECIAL_WITHOUT_PLAYER）は人間の装備に関係なく持ち技を使う。
      */
     aiSpecialsOn() {
       // 練習モードの CPU は球出し役なので、技は使わない（レッスンで技を装備していても）
       if (!CPU.SPECIALS || this.practice) return false;
-      return !SPECIAL.AI.REQUIRE_PLAYER_SPECIALS || this.specials.length > 0;
+      return !SPECIAL.AI.REQUIRE_PLAYER_SPECIALS || CPU.SPECIAL_WITHOUT_PLAYER || this.specials.length > 0;
     }
 
     /**
@@ -1802,14 +1805,13 @@
      */
     refreshSpecials() {
       SPECIAL_MOVES.forEach((m) => { this.specialUses[m.key] = SPECIAL.USES_PER_GAME; });
-      const moves = this.aiMoves();
       ACTORS.forEach((who) => {
         if (who === 'you') return;
         const uses = this.actor(who).specialUses;
-        // 前の難易度で配った持ち分を残さない（Extreme→Hard と選び直したとき、
+        // 前の難易度・選手で配った持ち分を残さない（Extreme→Hard と選び直したとき、
         // Hard では使えないはずの技の回数が残ったままになるのを防ぐ）。
         Object.keys(uses).forEach((key) => { delete uses[key]; });
-        moves.forEach((move) => { uses[move] = CPU.SPECIAL_USES; });
+        this.aiMoves(who).forEach((move) => { uses[move] = CPU.SPECIAL_USES; });
       });
     }
 
@@ -1835,7 +1837,7 @@
     }
 
     /**
-     * AI の縮地（Extreme のみ。SPECIAL.AI.MOVES_ALL 参照）を、必要なら全員ぶん出す。
+     * AI の縮地（Extreme で、持ち技にしている選手のみ。config.SPECIAL_SIGNATURES 参照）を、必要なら全員ぶん出す。
      * 人間は「溜めを離した瞬間」に跳ぶ（chargeRelease → dashToBall）が、AI には溜めが
      * 無いので、飛んできた球がネットを越えた瞬間に1回だけ判断する（tryAiDash）。
      * **movePlayers() のいちばん
@@ -1844,9 +1846,9 @@
      * 実速度もスタミナ消費も跳ね上がった扱いになる。
      */
     tickAiDash() {
-      if (!this.aiSpecialsOn() || this.aiMoves().indexOf('shukuchi') === -1) return;
+      if (!this.aiSpecialsOn()) return;
       ACTORS.forEach((who) => {
-        if (who === 'you') return;
+        if (who === 'you' || this.aiMoves(who).indexOf('shukuchi') === -1) return;
         // シングルスでコートに立っているのは cpu だけ。相方（cpuMate / youMate）は状態としては
         // 居続けるので、ここで外さないと「見えない選手が縮地を使い、その回数まで減る」ことになる
         // （実測：1ゲーム3回のはずの縮地が7回出ていた原因）。
@@ -3750,10 +3752,16 @@
      * ディップ（playerShot()）で足元を狙う相手。ネットから DIP.FOE_Z 以内に詰めている
      * 相手がいなければ null（＝ディップにならず、ふつうの溜めなしトップスピン）。
      * ダブルスは相手ペアのうちネットに近い方（前衛）を狙う。
+     * シングルスでネットへ詰めてくる途中（cpuNetRush）の cpu も「詰めている」に数える：
+     * こちらが打つ瞬間はまだ FOE_Z より後ろにいることが多いが、球が届く頃にはネット際にいる。
+     * 立ち位置だけで見ていた頃は、ベースラインから打つとほぼ毎回ふつうの溜めなしトップスピン
+     * （頂点 4.7m の山なり）になり、詰めてきた cpu に約145km/h のスマッシュで叩かれていた
+     * （ユーザー報告「ディップが初めから浮いていて、そのまま叩かれる」）。
      */
     dipTarget() {
       const foe = this.doubles ? this.doublesFoes('you').near : this.cpu;
-      return Math.abs(foe.z) <= DIP.FOE_Z ? foe : null;
+      const rushing = !this.doubles && this.cpuNetRush;
+      return rushing || Math.abs(foe.z) <= DIP.FOE_Z ? foe : null;
     }
 
     /**
@@ -5165,7 +5173,7 @@
      */
     rollAiCommits(who) {
       const on = this.aiSpecialsOn();
-      const moves = this.aiMoves();
+      const moves = this.aiMoves(who);
       this.dashCommit[who] = on && moves.indexOf('shukuchi') !== -1
         && Math.random() < CPU.SPECIAL_CHANCE;
       this.diveCommit[who] = on && moves.indexOf('divingVolley') !== -1
@@ -5847,7 +5855,7 @@
     }
 
     /**
-     * AI の飛びつきボレー（Extreme のみ。SPECIAL.AI.MOVES_ALL 参照）。
+     * AI の飛びつきボレー（Extreme で、持ち技にしている選手のみ。config.SPECIAL_SIGNATURES 参照）。
      * 人間の条件（SPECIAL_MATCH.divingVolley＝「ノーバウンドだが、普通に振ったのでは
      * 届かない」）をそのまま AI の当たり判定へ移したもので、伸びたリーチ
      * （SPECIAL.DIVE.REACH_MULT）でだけ届く球のときに飛び込むと決め、この1打に技が乗る旗を
@@ -5862,7 +5870,7 @@
      */
     tryAiDive(who, ball, reach) {
       if (!this.aiSpecialsOn() || !this.diveCommit[who]) return null;
-      if (this.aiMoves().indexOf('divingVolley') === -1) return null;
+      if (this.aiMoves(who).indexOf('divingVolley') === -1) return null;
       if (this.usesLeft('divingVolley', who) <= 0) return null;
       if (ball.bounces !== 0) return null; // ボレーの場面だけ（バウンド後の球は対象外）
       const actor = this.actor(who);

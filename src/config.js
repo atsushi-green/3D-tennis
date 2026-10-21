@@ -471,7 +471,8 @@
      *
      * 効くのは cpu / cpuMate だけでなく **ダブルスの味方 youMate も同じ**（難易度を
      * 上げると味方も同じだけ強くなる、という CPU_LEVELS の方針に合わせている）。
-     * - REQUIRE_PLAYER_SPECIALS  人間が技を1つも選んでいないときは AI も使わない。
+     * - REQUIRE_PLAYER_SPECIALS  人間が技を1つも選んでいないときは AI も使わない
+     *   （Hard だけ。Extreme は CPU.SPECIAL_WITHOUT_PLAYER で無視する）。
      *   スタート画面で何も選ばなければ「従来とまったく同じゲーム」という約束を
      *   壊さないため。AI にだけ技を持たせたいときは false にする。
      * - SETTLE_T  鷹の目の条件（人間の「溜め5割以上」に相当）。足を止めて構えられた
@@ -489,11 +490,13 @@
       MOVES: ['kickServe', 'dunkSmash', 'tweener', 'driveVolley', 'jackknife', 'buggyWhip', 'rising',
         'hawkEye'],
       /**
-       * 難易度 Extreme（`CPU.SPECIAL_ALL_MOVES`）で使う一覧。上の MOVES に、Hard では
+       * 難易度 Extreme（`CPU.SPECIAL_SIGNATURE`）で、選手ごとの持ち技（CHARACTERS の specials）を
+       * 選ぶもとになる一覧（**並び＝優先度**。持ち技はこの順に並べ直して使う）。上の MOVES に、Hard では
        * 外してあった**飛びつきボレーと縮地**を足した全10種で、並びは人間の SPECIAL_MOVES と
        * 同じ＝優先度も同じ。この2つは「本来なら届かない球に届く」＝AI の守備範囲そのものを
        * 広げる技なので、Hard では意図的に持たせていない（上のコメント参照）。Extreme は
-       * まさにその「取られるはずの球まで拾ってくる相手」を出す段階なので、ここで解禁する。
+       * まさにその「取られるはずの球まで拾ってくる相手」を出す段階なので、持ち技に入っている
+       * 選手（スピードスターなど）にだけ解禁する。
        * 2つとも発動の判断どころが他の技と違い、当たる瞬間ではなく**その前**で決まる：
        * - 飛びつきボレー … 普通のリーチでは届かないノーバウンドに手を伸ばす瞬間
        *   （game.js#swingAiAt。AI_SPECIAL_MATCH には入れない）
@@ -1627,10 +1630,15 @@
     // CPU/AI が必殺技を使うか。難易度プリセット（CPU_LEVELS）が上書きする値で、
     // 素の値＝normal は false。hard / extreme で true にしてある（何をどう使うかは SPECIAL.AI）。
     SPECIALS: false,
-    // 以下3つは SPECIALS が true のときだけ効く「AI の技の使い方」。素の値は hard のやり方
-    // （守備範囲を広げない8種・技ごとに1ゲーム1回・CHANCE で外す）で、extreme だけが
-    // 全10種・複数回・ほぼ必ず出す、に上書きする（CPU_LEVELS 参照）。
-    SPECIAL_ALL_MOVES: false,            // true＝飛びつきボレー・縮地も含む全10種（SPECIAL.AI.MOVES_ALL）
+    // 以下は SPECIALS が true のときだけ効く「AI の技の使い方」。素の値は hard のやり方
+    // （みな同じ守備範囲を広げない8種・技ごとに1ゲーム1回・CHANCE で外す・人間が技を選んで
+    // いなければ使わない）で、extreme だけが「選手ごとの持ち技・複数回・ほぼ必ず出す・
+    // 人間の装備に関係なく使う」に上書きする（CPU_LEVELS 参照）。
+    // true＝AI の技を選手ごとの持ち技（CHARACTERS の specials ＝ SPECIAL_SIGNATURES）にする。
+    // 持ち技には飛びつきボレー・縮地も入りうる（SPECIAL.AI.MOVES_ALL の中から選ぶ）。
+    SPECIAL_SIGNATURE: false,
+    // true＝人間が技を1つも選んでいなくても AI は持ち技を使う（SPECIAL.AI.REQUIRE_PLAYER_SPECIALS を無視）
+    SPECIAL_WITHOUT_PLAYER: false,
     SPECIAL_USES: SPECIAL.USES_PER_GAME, // **技ごとに**1ゲームに使える回数（人間と同じ回数が素の値）
     SPECIAL_CHANCE: SPECIAL.AI.CHANCE,   // 条件がそろった1打で実際に出す確率
     NET_RUSH_STEPS: 6,      // 迎え撃つ深さの候補数（ネット際〜今いる深さを何分割して探すか）
@@ -4239,8 +4247,10 @@
     /**
      * Extreme（ユーザー要望「hard よりも強い動きをする、必殺技を1ゲーム中複数使う相手」）。
      * hard の各値をさらに1段きつくしたうえで、**違いの主役は必殺技の使い方**にしてある：
-     * - 技は全10種（SPECIAL.AI.MOVES_ALL）＝ hard では守備範囲が広がるからと外していた
-     *   飛びつきボレーと縮地まで使ってくる。
+     * - 技は**選手ごとの持ち技**（CHARACTERS の specials。ユーザー要望「CPU 選手ごとに
+     *   必殺技を割り当てる」）。hard では守備範囲が広がるからと外していた飛びつきボレーと
+     *   縮地も、持ち技に入っている選手は使ってくる。最強の選手は全10種。
+     * - 自分が技を1つも選んでいなくても使ってくる（SPECIAL_WITHOUT_PLAYER）。
      * - 回数は技ごとに1ゲーム SPECIAL_USES 回（hard は1回）。
      * - 条件がそろったときに実際に出す確率も上げてある（SPECIAL_CHANCE）。
      *
@@ -4295,7 +4305,8 @@
         APPROACH_CHANCE: 0.62, // hard(0.50)より積極的にネットへ出てくる
         CHANCE_ATTACK: 1,      // ゆるい球は見逃さず叩く
         SPECIALS: true,
-        SPECIAL_ALL_MOVES: true, // 飛びつきボレー・縮地も含む全10種
+        SPECIAL_SIGNATURE: true, // 選手ごとの持ち技（CHARACTERS の specials）。飛びつきボレー・縮地も入りうる
+        SPECIAL_WITHOUT_PLAYER: true, // 自分が技を選んでいなくても、相手は持ち技を使ってくる
         SPECIAL_USES: 3,         // **技ごとに**1ゲーム3回（hard は1回）
         SPECIAL_CHANCE: 0.9,     // 条件がそろえばほぼ必ず出す（hard は 0.7）
         DROP_MISREAD_CHANCE: 0.15, // ドロップにも引っかかりにくい（素の値は 0.2）
@@ -4728,6 +4739,11 @@
    *   省略（オールラウンダー）は CPU.SPIN_FLAT_CHANCE 等の既定の混ぜ方＝これまでと同じ。
    *   人間（you）が操作する間は使わない（球種は押したキーで決まる）。カスタムの選手は、
    *   カスタムにする前に選んでいた選手の spin を引き継ぐ（applySpinPref）。
+   * - specials その選手が CPU/AI として持つ必殺技（SPECIAL.AI.MOVES_ALL のキー。ここでの並びは
+   *   問わず、使うときは MOVES_ALL の順＝優先度に並べ直す）。効くのは難易度 Extreme だけ
+   *   （CPU.SPECIAL_SIGNATURE。Hard は選手によらず SPECIAL.AI.MOVES）。選手を選べば自動で
+   *   決まり、カスタムは spin と同じく、もとにした選手の持ち技を引き継ぐ。型に合わせて3つずつ
+   *   （最強の選手だけ全10種）。人間（you）が操作する間は使わない（自分の技はスタート画面で選ぶ）。
    */
   const CHARACTER_BUDGET = SKILL_DEFAULT * SKILLS.filter((s) => !s.aiOnly).length;
   const CHARACTERS = [
@@ -4735,6 +4751,7 @@
       key: 'standard',
       temper: 'normal',
       cpuStyle: 'none',
+      specials: ['kickServe', 'driveVolley', 'hawkEye'],
       name: 'ケン・アサギ',
       type: 'オールラウンダー',
       text: '得意も苦手もない、基準になる選手。迷ったらこの人。',
@@ -4752,6 +4769,7 @@
         serve: { flat: 0.75, top: 0.15, slice: 0.10 },
         stroke: { flat: 0.50, top: 0.35, slice: 0.15 },
       },
+      specials: ['dunkSmash', 'driveVolley', 'jackknife'],
       name: 'ボリス・ヴァルガ',
       type: 'ビッグサーバー',
       text: '重いサーブとスマッシュで、ポイントを短く決める。足が遅く、走らされると苦しい。',
@@ -4769,6 +4787,7 @@
         serve: { flat: 0.25, top: 0.45, slice: 0.30 },
         stroke: { flat: 0.15, top: 0.65, slice: 0.20 },
       },
+      specials: ['tweener', 'shukuchi', 'buggyWhip'],
       name: 'ルシア・ベガ',
       type: 'カウンターパンチャー',
       text: 'どこまでも走って拾い、ミスをしない。決め球は持たず、相手が崩れるのを待つ。',
@@ -4786,6 +4805,7 @@
         serve: { flat: 0.35, top: 0.15, slice: 0.50 },
         stroke: { flat: 0.30, top: 0.25, slice: 0.45 },
       },
+      specials: ['kickServe', 'divingVolley', 'driveVolley'],
       name: 'オリバー・ハート',
       type: 'サーブ&ボレーヤー',
       text: 'サーブから一気にネットへ詰め、ボレーで仕留める。後ろでの打ち合いは苦手で、ミスも出る。',
@@ -4803,6 +4823,7 @@
         serve: { flat: 0.60, top: 0.25, slice: 0.15 },
         stroke: { flat: 0.60, top: 0.30, slice: 0.10 },
       },
+      specials: ['dunkSmash', 'buggyWhip', 'rising'],
       name: 'レオ・ブラント',
       type: 'パワーヒッター',
       text: 'フォアの強打で押し込む。当たれば誰より速いが、ミスも多い。',
@@ -4820,6 +4841,7 @@
         serve: { flat: 0.40, top: 0.40, slice: 0.20 },
         stroke: { flat: 0.35, top: 0.50, slice: 0.15 },
       },
+      specials: ['tweener', 'shukuchi', 'buggyWhip'],
       name: 'ミア・ソーン',
       type: 'スピードスター',
       text: 'コートを駆け回る俊足で、届かないはずの球に届く。サーブの威力はない。',
@@ -4837,6 +4859,7 @@
         serve: { flat: 0.30, top: 0.25, slice: 0.45 },
         stroke: { flat: 0.30, top: 0.30, slice: 0.40 },
       },
+      specials: ['tweener', 'jackknife', 'hawkEye'],
       name: 'エマ・ルグラン',
       type: 'テクニシャン',
       text: 'バックハンドとボレーの名手。崩れずに打ち分ける。足は速くない。',
@@ -4854,6 +4877,7 @@
         serve: { flat: 0.35, top: 0.30, slice: 0.35 },
         stroke: { flat: 0.35, top: 0.30, slice: 0.35 },
       },
+      specials: ['kickServe', 'rising', 'hawkEye'],
       name: 'ヨハン・ベルク',
       type: 'ベテラン',
       text: '読みの速さと広い守備範囲、組み立てのうまいサーブ。足と体力は衰えた。',
@@ -4873,6 +4897,7 @@
         serve: { flat: 0.65, top: 0.25, slice: 0.10 },
         stroke: { flat: 0.45, top: 0.40, slice: 0.15 },
       },
+      specials: SPECIAL.AI.MOVES_ALL.slice(),
       name: 'レイ・カグラ',
       type: '最強のチャンピオン',
       text: 'すべての能力が最高。弱点のない、最強の選手。相手に選べば、どの強さでも手ごわい。',
@@ -4973,8 +4998,15 @@
   const SPIN_PREFS = Object.fromEntries(ROSTER.map((r) => [r.key, { serve: null, stroke: null }]));
 
   /**
-   * 1人の「好む球種」を、選手（CHARACTERS）のものに揃える。能力値は変えない
-   * （カスタムの選手を、もとにした選手の好みに戻すときに main.js が呼ぶ）。
+   * 枠ごとの「持ち技」（CHARACTERS の specials を SPECIAL.AI.MOVES_ALL の順に並べたもの）。
+   * SPIN_PREFS と同じく中身（配列の要素）の書き換えで更新し、applySpinPref() が一緒に揃える。
+   * 使うのは Extreme の AI だけ（game.js#aiMoves）。
+   */
+  const SPECIAL_SIGNATURES = Object.fromEntries(ROSTER.map((r) => [r.key, []]));
+
+  /**
+   * 1人の「好む球種」と「持ち技」（SPECIAL_SIGNATURES）を、選手（CHARACTERS）のものに揃える。
+   * 能力値は変えない（カスタムの選手を、もとにした選手の好みに戻すときに main.js が呼ぶ）。
    * @param {'you'|'youMate'|'cpu'|'cpuMate'} who
    * @param {string} key CHARACTERS のキー（見つからなければ既定の混ぜ方）
    */
@@ -4984,7 +5016,11 @@
     if (!SPIN_PREFS[who]) return;
     SPIN_PREFS[who].serve = spin.serve || null;
     SPIN_PREFS[who].stroke = spin.stroke || null;
+    const own = (character && character.specials) || [];
+    SPECIAL_SIGNATURES[who].splice(0, Infinity, ...SPECIAL.AI.MOVES_ALL.filter((m) => own.indexOf(m) !== -1));
   }
+  // 最初は4人とも既定の選手（resetRatings() と同じ状態）。既定の選手も持ち技はあるので揃えておく
+  ROSTER.forEach((r) => applySpinPref(r.key, CHARACTER_DEFAULT));
 
   /**
    * 好む球種の割合（flat/top/slice、合計1）。null なら既定の混ぜ方を同じ形に直して返す。
@@ -5067,6 +5103,6 @@
     SKILLS, ROSTER, SKILL_MIN, SKILL_MAX, SKILL_DEFAULT, ATTR_SPREAD, ATTRS, NEUTRAL_ATTR,
     CHARACTERS, CHARACTER_BUDGET, CHARACTER_DEFAULT, TOURNAMENT,
     setRating, getRating, resetRatings, randomizeRatings, applyCharacter, shotSkill,
-    SPIN_PREFS, applySpinPref, spinMix,
+    SPIN_PREFS, applySpinPref, spinMix, SPECIAL_SIGNATURES,
   };
 })(window.RallyOne = window.RallyOne || {});

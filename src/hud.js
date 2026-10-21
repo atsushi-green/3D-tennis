@@ -6,7 +6,7 @@
   const { roundName } = RallyOne.tournament;
   const {
     GUIDE, SERVE, WIND, STAMINA, SKILLS, ROSTER, SKILL_MIN, SKILL_MAX, SKILL_DEFAULT, getRating,
-    SPIN_PREFS, spinMix,
+    SPIN_PREFS, spinMix, SPECIAL_SIGNATURES,
     CHARACTERS, CHARACTER_BUDGET, CHARACTER_DEFAULT, THEME, SURFACE_COLORS,
     SPECIAL, SPECIAL_MOVES, SPECIAL_PRESET, PRACTICE, MATCH_FORMATS, TOURNAMENT,
   } = RallyOne.config;
@@ -831,7 +831,25 @@
       if (who === 'you') notes.push('AI が打つときの好み。自分はキーで選ぶ');
       const head = text('div', 'cdSpinHead', '好む球種');
       if (notes.length) head.append(text('span', '', `（${notes.join('。')}）`));
-      this.detail.spin.replaceChildren(head, ...rows);
+      this.detail.spin.replaceChildren(head, ...rows, ...this.signatureRows(who, base));
+    }
+
+    /**
+     * 選手の詳細に「持ち技」（Extreme の AI が使う必殺技。config.SPECIAL_SIGNATURES）を出す。
+     * 自分（you）は技をスタート画面で選ぶので出さない。
+     * @param {string} who ROSTER のキー
+     * @param {object|false} base カスタムのもとにした選手（カスタムでなければ false）
+     */
+    signatureRows(who, base) {
+      const moves = SPECIAL_SIGNATURES[who];
+      if (who === 'you' || !moves.length) return [];
+      const head = text('div', 'cdSpinHead', '持ち技');
+      const notes = ['難易度 Extreme で AI が使う'];
+      if (base) notes.push(`「${base.name}」のもの`);
+      head.append(text('span', '', `（${notes.join('。')}）`));
+      const row = text('div', 'cdSpinRow cdSignature');
+      moves.forEach((key) => row.append(text('span', 'main', SPECIAL_MOVES.find((m) => m.key === key).label)));
+      return [head, row];
     }
 
     /**
