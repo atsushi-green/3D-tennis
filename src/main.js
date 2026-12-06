@@ -4,12 +4,18 @@
 
   const {
     PHYSICS, applyCpuLevel, applyCpuStyle, applySurface, applyMatchFormat, MATCH_FORMATS, TOSS,
-    setRating, getRating, resetRatings, randomizeRatings, applyCharacter,
+    setRating, getRating, resetRatings, randomizeRatings, applyCharacter, applySpinPref,
     SKILLS, ROSTER, CHARACTERS, CHARACTER_DEFAULT,
     SPECIAL_MOVES, SPECIAL_PRESET, PRACTICE, LINE_CALL, REPLAY,
   } = RallyOne.config;
   const { clamp } = RallyOne.math;
-  const { sfx, unlock } = RallyOne.audio;
+  const { pointLabel } = RallyOne.scoring;
+  const {
+    createTournament, opponentOf, recordResult, roundName,
+  } = RallyOne.tournament;
+  const { sfx, unlock, place } = RallyOne.audio;
+  /** 球の位置から聞こえるように定位する音（hooks.sound の名前） */
+  const BALL_SOUNDS = new Set(['serve', 'hit', 'bounce', 'netIn']);
 
   const input = new RallyOne.Input();
   const hud = new RallyOne.Hud();
@@ -34,6 +40,8 @@
   /** スタート画面で選んだ時間帯（'day'｜'night'）と天候（true＝にわか雨が降りうる）。既定は晴れたデー。 */
   let session = 'day';
   let rainOn = false;
+  /** スタート画面で選んだ視点（'third'＝後ろの中継カメラ｜'first'＝自分の選手の目）。既定は三人称。 */
+  let view = 'third';
   /** スタート画面で選んだ試合の長さ（1セットのゲーム数と、何セットマッチか）。config.MATCH_FORMATS */
   let formatGames = MATCH_FORMATS.DEFAULT.games;
   let formatSets = MATCH_FORMATS.DEFAULT.sets;
@@ -64,6 +72,16 @@
    * 作りかけの値から続けられるように覚えておく。
    */
   const customRatings = {};
+  /**
+   * 枠ごとの「カスタムのもとにした選手」（config.CHARACTERS の key）。カスタムにした瞬間に
+   * 選んでいた選手で、その選手の好む球種（config.SPIN_PREFS）をカスタムでも引き継ぐ。
+   * 別の選手を挟んでカスタムに戻したときも、能力値（customRatings）と一緒にこれへ戻す。
+   */
+  const customBase = {};
+  /** その枠をカスタムにする直前に呼ぶ。もう カスタムなら、もとにした選手はそのまま。 */
+  const enterCustom = (who) => {
+    if (picks[who] !== 'custom') customBase[who] = picks[who];
+  };
   const ratingsOf = (who) => Object.fromEntries(SKILLS.map((s) => [s.key, getRating(who, s.key)]));
   /** トス（コイントス）に人間が勝ち、サーブ/レシーブの選択を待っている間だけ true。 */
   let awaitingToss = false;
@@ -86,6 +104,20 @@
   let lessonCursor = 0;
   /** このページを開いてからクリアしたレッスンの key（一覧に ✓ を付ける）。 */
   const clearedLessons = new Set();
+  /**
+   * トーナメントモード（tournament.js の組み合わせ）。出ている間だけ持ち、やめる・終わって
+   * スタート画面へ戻ると null。試合中もそのまま持っていて、スタッツ画面を閉じたところで結果を書き込む。
+   */
+  let tournament = null;
+  /** トーナメント表を開いている間だけ true（スタート画面の上で、#menuBody と差し替え）。 */
+  let tournamentOpen = false;
+  /**
+   * トーナメントに入る前の CPU 枠の能力値。試合ごとに相手の選手で上書きするので、
+   * トーナメントを抜けるときにスタート画面で選んでいた値へ戻す。
+   */
+  let cpuRatingsBefore = null;
+  /** 最後に出したスタッツ（トーナメントの結果として、閉じたときに記録する）。 */
+  let lastSummary = null;
 
   /**
    * Game を作る。練習モードでレッスンを替える／スタート画面へ戻るときは作り直す
@@ -95,10 +127,16 @@
   const createGame = () => new RallyOne.Game({
     input,
     hooks: {
-      sound: (name, ...args) => sfx[name](...args),
+      // 球が鳴らす音（打球・バウンド・ネット）は、球のいる場所から聞こえるように定位する
+      // （AUDIO.SPATIAL。カメラから見て左右・背後）。それ以外の音は今までどおり真ん中で鳴らす。
+      sound: (name, ...args) => {
+        place(BALL_SOUNDS.has(name) ? world.earOf(game.ball) : null);
+        sfx[name](...args);
+        place(null);
+      },
       call: (big, sub, shot) => hud.showCall(big, sub, shot),
       clearCall: () => hud.hideCall(),
-      score: () => hud.renderScore(game.match, game.server, game.stats),
+      score: () => showScore(),
       wind: (x, z) => hud.setWind(x, z),
       serveSpeed: (kmh) => hud.setServeSpeed(kmh),
       // 1セットが終わって振り返りを出す番になった（game.js が締めのカットを終えたところで呼ぶ）。
@@ -109,24 +147,60 @@
   });
   let game = createGame();
 
+  /**
+   * スコアを画面のスコアボード（hud）と会場のスコアボード（world）の両方へ出す。会場の盤面は
+   * 文字を描くだけなので、ポイントの呼び方（15/30/40/Ad、タイブレークの素点）はここで決めて渡す。
+   */
+  function showScore() {
+    const { match, server } = game;
+    hud.renderScore(match, server, game.stats);
+    const label = (mine, theirs) => (match.tiebreak
+      ? String(match.tiebreakPoints[mine]) : pointLabel(match.points[mine], match.points[theirs]));
+    const names = hud.teamNames || {};
+    world.setScoreboard({
+      names: { you: names.you || 'YOU', cpu: names.cpu || 'CPU' },
+      sets: match.setScores.map((set) => ({ you: set.you, cpu: set.cpu })),
+      games: { you: match.games.you, cpu: match.games.cpu },
+      points: { you: label('you', 'cpu'), cpu: label('cpu', 'you') },
+      server,
+    });
+  }
+
+  /** トーナメントで次に当たる相手（config.CHARACTERS の1人）。トーナメント中でなければ null。 */
+  const tournamentOpponent = () => {
+    const opp = tournament && opponentOf(tournament);
+    return opp ? CHARACTERS.find((c) => c.key === opp.key) : null;
+  };
+  /** この試合の4つの枠の選手。トーナメント中は CPU 枠だけ、その回戦の相手に差し替える。 */
+  const matchPicks = () => {
+    const opp = tournamentOpponent();
+    return opp ? { ...picks, cpu: opp.key } : picks;
+  };
+
   /** applyCpuLevel/Style/Surface を適用してから実際に試合を始める（トスの結果が決まった後）。 */
   function beginMatch(wantDoubles, initialServer) {
+    const opp = tournamentOpponent();
     applyCpuLevel(cpuLevel);
-    applyCpuStyle(cpuStyle); // 必ず applyCpuLevel() の後（config.js のコメント参照）
+    // 必ず applyCpuLevel() の後（config.js のコメント参照）。トーナメントは相手の選手の型どおり
+    applyCpuStyle(opp ? opp.cpuStyle : cpuStyle);
     applySurface(surface);
     applyMatchFormat(formatGames, formatSets);
     hud.hideStartScreen();
     hud.setMatchLevel(cpuLevel);
-    hud.setPlayerNames(picks, wantDoubles);
+    const who = matchPicks();
+    hud.setPlayerNames(who, wantDoubles);
+    hud.setTournamentRound(opp ? roundName(tournament.round) : null);
+    hud.setMatchStatsAction(opp ? 'トーナメント表へ' : '次の試合へ');
     game.setGuide(guide);
     game.setSpecials(specials);
     game.setRain(rainOn);
     // 選んだ選手の気性（ポイントの後の感情表現の出やすさ）。カスタムは型がないので 'normal'
     game.setTempers(Object.fromEntries(ROSTER.map((r) => {
-      const character = CHARACTERS.find((c) => c.key === picks[r.key]);
+      const character = CHARACTERS.find((c) => c.key === who[r.key]);
       return [r.key, character ? character.temper : 'normal'];
     })));
     game.start(wantDoubles, initialServer);
+    showScore(); // 会場のスコアボードにも選んだ選手の名前を出す
   }
 
   /* ------------------------------------------------------------ 練習モード */
@@ -196,6 +270,54 @@
     else beginPractice(next);
   }
 
+  /* ------------------------------------------------------ トーナメント */
+
+  const tournamentFormat = () => ({ games: formatGames, sets: formatSets, level: cpuLevel });
+
+  /** O：トーナメント表を開く。出ていなければ、自分の枠の選手で新しい組み合わせを作る。 */
+  function openTournament() {
+    if (!tournament) {
+      tournament = createTournament(picks.you);
+      cpuRatingsBefore = ratingsOf('cpu');
+    }
+    tournamentOpen = true;
+    hud.showTournament(tournament, tournamentFormat());
+  }
+
+  /** トーナメントを抜けてスタート画面の設定へ戻る（CPU 枠はトーナメント前の選手に戻す）。 */
+  function leaveTournament() {
+    tournamentOpen = false;
+    hud.hideTournament();
+    if (!tournament) return;
+    tournament = null;
+    SKILLS.forEach((s) => setRating('cpu', s.key, cpuRatingsBefore[s.key]));
+    applySpinPref('cpu', picks.cpu === 'custom' ? customBase.cpu : picks.cpu);
+    hud.setPicks(picks, customBase);
+  }
+
+  /** トーナメント表の Space：次の試合を始める（もう終わっていればスタート画面へ）。 */
+  function playTournamentMatch() {
+    const opp = tournamentOpponent();
+    if (!opp) {
+      leaveTournament();
+      return;
+    }
+    applyCharacter('cpu', opp.key);
+    tournamentOpen = false;
+    hud.hideTournament();
+    beginToss(false); // トーナメントはシングルス
+  }
+
+  /** トーナメントの1試合のスタッツ画面を閉じた：結果を書き込み、トーナメント表へ戻る。 */
+  function finishTournamentMatch(summary) {
+    recordResult(tournament, summary.winner === 'you', summary.sets);
+    replaceGame();
+    hud.showStartScreen();
+    hud.setTournamentRound(null);
+    world.sync(game, 0); // 背後のコートも立ち位置・会場の向きを初期へ戻す
+    openTournament();
+  }
+
   /**
    * 試合開始時のトス（コイントス）。実際の試合と同じく、勝った側がサーブ／レシーブを選ぶ。
    * 人間が勝ったらスタート画面で選ばせ（onSelectToss を待つ）、CPUが勝ったら
@@ -259,6 +381,13 @@
       hud.setRainOption(on);
     },
     onToggleRain: () => menu.onSelectRain(!rainOn),
+    // 視点は見え方だけ（ゲームの仕組みは同じ）なので、選んだ時点でそのまま world へ渡す
+    onSelectView: (name) => {
+      view = name;
+      hud.setView(name);
+      world.setView(name);
+    },
+    onToggleView: () => menu.onSelectView(view === 'third' ? 'first' : 'third'),
     onSelectFirstServe: (choice) => {
       firstServe = choice;
       hud.setFirstServe(choice);
@@ -296,7 +425,10 @@
         : sameSpecials(specials, SPECIAL_PRESETS.preset) ? 'all' : 'none';
       menu.onSpecialPreset(next);
     },
-    onPlay: () => beginToss(doubles),
+    onPlay: () => {
+      if (tournament) leaveTournament(); // 念のため（トーナメント表が出ている間はボタンが見えない）
+      beginToss(doubles);
+    },
     onSelectToss: (choice) => {
       awaitingToss = false;
       beginMatch(doublesPending, choice === 'serve' ? 'you' : 'cpu');
@@ -313,9 +445,10 @@
       if (key !== 'custom') applyCharacter(who, key);
       else if (customRatings[who]) {
         SKILLS.forEach((s) => setRating(who, s.key, customRatings[who][s.key]));
-      }
+        applySpinPref(who, customBase[who]);
+      } else enterCustom(who);
       picks[who] = key;
-      hud.setPicks(picks);
+      hud.setPicks(picks, customBase);
       // 相手の主力を選んだら、その選手の型に合わせて CPU のプレースタイルも切り替える
       // （例：サーブ&ボレーヤー → サーブ&ボレー）。カスタムは型がないので今の選択のまま。
       if (who === 'cpu') {
@@ -326,9 +459,10 @@
     // つまみを動かしたら、その枠は「カスタム」になる（選んでいた選手をもとにした微調整）
     onChange: (who, key, value) => {
       setRating(who, key, value);
+      enterCustom(who);
       picks[who] = 'custom';
       customRatings[who] = ratingsOf(who);
-      hud.setPicks(picks);
+      hud.setPicks(picks, customBase);
     },
     // 既定（全項目3）は CHARACTER_DEFAULT の能力値そのもの（tests/smoke.mjs で確かめている）
     onReset: () => {
@@ -336,20 +470,22 @@
       ROSTER.forEach((r) => {
         picks[r.key] = CHARACTER_DEFAULT;
         delete customRatings[r.key];
+        delete customBase[r.key];
       });
-      hud.setPicks(picks);
+      hud.setPicks(picks, customBase);
       menu.onSelectStyle(CHARACTERS.find((c) => c.key === CHARACTER_DEFAULT).cpuStyle);
     },
     onRandom: () => {
-      randomizeRatings();
+      randomizeRatings(); // 好む球種は変えない＝いま選んでいた選手のものを引き継ぐ
       ROSTER.forEach((r) => {
+        enterCustom(r.key);
         picks[r.key] = 'custom';
         customRatings[r.key] = ratingsOf(r.key);
       });
-      hud.setPicks(picks);
+      hud.setPicks(picks, customBase);
     },
   });
-  hud.setPicks(picks);
+  hud.setPicks(picks, customBase);
   hud.buildMenu(menu);
   hud.setMatchFormat(formatGames, formatSets);
   hud.buildSpecials({ onToggle: menu.onToggleSpecial, onPreset: menu.onSpecialPreset });
@@ -357,6 +493,11 @@
   // 試合後のスタッツ画面の「次の試合へ」。キーボード（Space/Enter）側は input.js が
   // 同じ closeMatchStats() を呼ぶ＝マウスとキーで挙動がずれない。
   hud.buildMatchStats({ onClose: () => closeMatchStats() });
+  hud.buildTournament({
+    onOpen: () => openTournament(),
+    onPlay: () => playTournamentMatch(),
+    onBack: () => leaveTournament(),
+  });
   hud.buildLessons({
     onOpen: () => openLessons(),
     onSelect: (index) => beginPractice(index),
@@ -394,13 +535,18 @@
     onCycleFirstServe: () => menu.onCycleFirstServe(),
     onToggleSession: () => menu.onToggleSession(),
     onToggleRain: () => menu.onToggleRain(),
+    onToggleView: () => menu.onToggleView(),
     onCycleGames: () => menu.onCycleGames(),
     onCycleSets: () => menu.onCycleSets(),
-    // リプレイのスキップは Space だけ（以前はどのキーでも飛んでしまい、ラリー用の
-    // キーに触れただけで意図せずスキップされていた）。チェンジエンズの休憩も同じ Space で
-    // 切り上げる。リプレイ中は game.update() が止まっていて休憩はまだ始まっていないので、
-    // 1回の押下で両方が飛ぶことはない。
+    // 演出のスキップは Space だけ（以前はどのキーでも飛んでしまい、ラリー用の
+    // キーに触れただけで意図せずスキップされていた）。リプレイ・チェンジエンズの休憩・
+    // マッチポイントの演出・締めのカット・雨天中断・ポイント間やフォールト後の一拍
+    // （game.skipPause）・ボールボーイの投げ渡し（world.skipFeed）を、どれも同じ Space で
+    // 切り上げる。1回の押下で飛ぶのは目の前の1つだけ：リプレイ中は game.update() が止まって
+    // いて後ろの演出はまだ始まっていないし、一拍を切り上げて始まった演出（チェンジエンズなど）は
+    // 次の押下で飛ぶ（skipPause を最後に呼ぶ）。
     onSkipReplay: () => {
+      const replaying = world.isReplaying();
       world.skipReplay();
       // ネットから落ちきる前に飛ばされても、ハイライトの候補としては録っておく
       if (netReplayPending) world.captureClip(netClipId);
@@ -409,6 +555,9 @@
       game.skipMatchPointCut();
       game.skipFinaleCut();
       game.skipRainDelay();
+      if (replaying) return;
+      world.skipFeed();
+      game.skipPause();
     },
     isMatchStatsOpen: () => matchStatsOpen,
     onCloseMatchStats: () => closeMatchStats(),
@@ -420,6 +569,10 @@
     isPracticing: () => !!game.practice,
     onNextLesson: () => nextLesson(),
     onBackToMenu: () => backToLessons(),
+    onOpenTournament: () => openTournament(),
+    isTournamentOpen: () => tournamentOpen,
+    onTournamentPlay: () => playTournamentMatch(),
+    onTournamentBack: () => leaveTournament(),
   });
 
   /**
@@ -430,6 +583,9 @@
     if (!matchStatsOpen) return;
     matchStatsOpen = false;
     hud.hideMatchStats();
+    // トーナメントは1試合ずつ。game.js が仕掛けた次のマッチは始めず、トーナメント表へ戻る
+    if (tournament && lastSummary) finishTournamentMatch(lastSummary);
+    lastSummary = null;
   }
 
   /** hud.setStamina() に渡す4人ぶんの残量をそのつど組み立てる。 */
@@ -442,7 +598,7 @@
     }, game.doubles);
   }
 
-  hud.renderScore(game.match, game.server, game.stats);
+  showScore();
   syncStamina();
   world.sync(game, 0); // スタート画面の後ろにも正しい配置で映しておく
 
@@ -469,6 +625,7 @@
         }
         if (!world.isReplaying()) {
           hud.showMatchStats(summary);
+          lastSummary = summary;
           pendingSummary = null;
           matchStatsOpen = true;
         }

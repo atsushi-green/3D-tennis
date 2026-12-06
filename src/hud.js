@@ -3,10 +3,12 @@
   'use strict';
 
   const { pointLabel } = RallyOne.scoring;
+  const { roundName } = RallyOne.tournament;
   const {
     GUIDE, SERVE, WIND, STAMINA, SKILLS, ROSTER, SKILL_MIN, SKILL_MAX, SKILL_DEFAULT, getRating,
+    SPIN_PREFS, spinMix, SPECIAL_SIGNATURES,
     CHARACTERS, CHARACTER_BUDGET, CHARACTER_DEFAULT, THEME, SURFACE_COLORS,
-    SPECIAL, SPECIAL_MOVES, SPECIAL_PRESET, PRACTICE, MATCH_FORMATS,
+    SPECIAL, SPECIAL_MOVES, SPECIAL_PRESET, PRACTICE, MATCH_FORMATS, TOURNAMENT,
   } = RallyOne.config;
   /** 練習モードのレッスン一覧の見出し（config.PRACTICE.LESSONS の group ごと） */
   const LESSON_GROUPS = { basic: '基本', special: '必殺技' };
@@ -23,6 +25,16 @@
     accent: '#e8eef5',
   };
   const PICKABLE = CHARACTERS.concat([CUSTOM]);
+  /** 選手の詳細に出す「好む球種」の行（config.SPIN_PREFS の serve／stroke）と球種の呼び名。 */
+  const SPIN_ROWS = [{ kind: 'serve', label: 'サーブ' }, { kind: 'stroke', label: 'ストローク' }];
+  const SPIN_NAMES = { flat: 'フラット', top: 'トップスピン', slice: 'スライス' };
+  /** クラスと文字を指定して要素を1つ作る（スタート画面の「選手」パネル用）。 */
+  const text = (tag, cls, value) => {
+    const el = document.createElement(tag);
+    el.className = cls;
+    if (value != null) el.textContent = value;
+    return el;
+  };
   const pickOf = (key) => PICKABLE.find((c) => c.key === key) || CUSTOM;
   const accentOf = (c) => (c.look ? c.look.accent : c.accent);
   /** レーダーチャートの軸＝人間にも効く項目（ネット志向は AI の動き方の好みなので外す）。 */
@@ -44,8 +56,8 @@
     smash: 'スマッシュ',
     'volley-forehand': 'ボレー',
     'volley-backhand': 'ボレー',
-    forehand: 'ロブ／ドロップ',
-    backhand: 'ロブ／ドロップ',
+    forehand: 'ロブ／ドロップ／ディップ',
+    backhand: 'ロブ／ドロップ／ディップ',
   };
   /**
    * 試合後のスタッツ画面に並べる行。value() は game.matchSummary() の 1チームぶんを受け取り、
@@ -263,6 +275,15 @@
         practiceMenu: $('practiceMenu'),
         lessonList: $('lessonList'),
         practiceBack: $('practiceBack'),
+        tournamentBtn: $('tournamentBtn'),
+        tournamentMenu: $('tournamentMenu'),
+        tmHead: $('tmHead'),
+        tmBracket: $('tmBracket'),
+        tmNext: $('tmNext'),
+        tmPlay: $('tmPlay'),
+        tmBack: $('tmBack'),
+        tourRound: $('tourRound'),
+        msCloseLabel: $('msCloseLabel'),
         call: $('call'),
         callBig: $('callBig'),
         callSub: $('callSub'),
@@ -316,6 +337,7 @@
         surfaceOpts: segs('surfaceRow'),
         sessionOpts: segs('sessionRow'),
         weatherOpts: segs('weatherRow'),
+        viewOpts: segs('viewRow'),
         styleOpts: segs('styleRow'),
         firstServeOpts: segs('firstServeRow'),
         guideOpts: segs('guideRow'),
@@ -362,6 +384,7 @@
       bind(this.el.surfaceOpts, handlers.onSelectSurface);
       bind(this.el.sessionOpts, handlers.onSelectSession);
       bind(this.el.weatherOpts, (level) => handlers.onSelectRain(level === 'rain'));
+      bind(this.el.viewOpts, handlers.onSelectView);
       bind(this.el.styleOpts, handlers.onSelectStyle);
       bind(this.el.firstServeOpts, handlers.onSelectFirstServe);
       bind(this.el.guideOpts, (level) => handlers.onSelectGuide(level === 'on'));
@@ -542,13 +565,6 @@
       this.rosterBars = {}; // key ＝ 能力のキー、値 ＝ その行のバーの部品（renderRoster が使う）
       this.slots = {};      // key ＝ 枠（ROSTER のキー）、値 ＝ その枠の表示の部品
 
-      const text = (tag, cls, value) => {
-        const el = document.createElement(tag);
-        el.className = cls;
-        if (value != null) el.textContent = value;
-        return el;
-      };
-
       // 対戦カード。cpu で始まる枠は右（相手側）。パートナー／CPU2 はシングルスでは使われない
       this.el.teamCpu.classList.add('cpu');
       ROSTER.forEach((actor) => {
@@ -589,11 +605,12 @@
         name: text('span', 'cdName'),
         type: text('span', 'cdType'),
         text: text('div', 'cdText'),
+        spin: text('div', 'cdSpin'),
       };
       const title = text('div', 'cdTitle');
       title.append(this.detail.name, this.detail.type);
       const words = text('div', '');
-      words.append(title, this.detail.text);
+      words.append(title, this.detail.text, this.detail.spin);
       this.el.cdTop.append(this.detail.face, words);
 
       this.buildRadar();
@@ -726,9 +743,11 @@
     /**
      * どの枠に誰を選んでいるかを受け取って描き直す（値そのものは main.js が持つ）。
      * @param {{[who:string]: string}} picks 枠ごとの config.CHARACTERS の key、または 'custom'
+     * @param {{[who:string]: string}} [customBase] カスタムの枠の、もとにした選手（CHARACTERS の key）
      */
-    setPicks(picks) {
+    setPicks(picks, customBase = {}) {
       this.picks = Object.assign({}, picks);
+      this.customBase = Object.assign({}, customBase);
       this.renderRoster();
     }
 
@@ -761,6 +780,7 @@
       this.detail.name.textContent = current.name;
       this.detail.type.textContent = current.type;
       this.detail.text.textContent = current.text;
+      this.renderSpinPref(who, current);
       this.renderRadar(who);
 
       let total = 0;
@@ -785,6 +805,51 @@
         : current.champion
           ? `能力の合計 ${total}（ネット志向を除く）— 全項目が最高。ほかの選手（合計 ${CHARACTER_BUDGET}）とは別格の強さ。`
           : `能力の合計 ${total}（ネット志向を除く）— 最強の選手を除き、みな同じ合計。違うのは得意・不得意だけ。`;
+    }
+
+    /**
+     * 選手の詳細に「好む球種」（CPU/AI として打つときの球種の割合）を出す。いちばん多い球種を
+     * 差し色で強調する。カスタムは、もとにした選手の好みを引き継いでいることも添える。
+     * @param {string} who ROSTER のキー
+     * @param {object} current 選んでいる選手（CHARACTERS の1人、または CUSTOM）
+     */
+    renderSpinPref(who, current) {
+      const rows = SPIN_ROWS.map(({ kind, label }) => {
+        const mix = spinMix(SPIN_PREFS[who][kind], kind);
+        const top = Object.keys(SPIN_NAMES).reduce((a, b) => (mix[b] > mix[a] ? b : a));
+        const row = text('div', 'cdSpinRow');
+        row.append(text('b', '', label));
+        Object.keys(SPIN_NAMES).forEach((spin) => {
+          const pct = text('span', spin === top ? 'main' : '', `${SPIN_NAMES[spin]} ${Math.round(mix[spin] * 100)}%`);
+          row.append(pct);
+        });
+        return row;
+      });
+      const notes = [];
+      const base = current === CUSTOM && CHARACTERS.find((c) => c.key === this.customBase[who]);
+      if (base) notes.push(`球種の好みは「${base.name}」のもの`);
+      if (who === 'you') notes.push('AI が打つときの好み。自分はキーで選ぶ');
+      const head = text('div', 'cdSpinHead', '好む球種');
+      if (notes.length) head.append(text('span', '', `（${notes.join('。')}）`));
+      this.detail.spin.replaceChildren(head, ...rows, ...this.signatureRows(who, base));
+    }
+
+    /**
+     * 選手の詳細に「持ち技」（Extreme の AI が使う必殺技。config.SPECIAL_SIGNATURES）を出す。
+     * 自分（you）は技をスタート画面で選ぶので出さない。
+     * @param {string} who ROSTER のキー
+     * @param {object|false} base カスタムのもとにした選手（カスタムでなければ false）
+     */
+    signatureRows(who, base) {
+      const moves = SPECIAL_SIGNATURES[who];
+      if (who === 'you' || !moves.length) return [];
+      const head = text('div', 'cdSpinHead', '持ち技');
+      const notes = ['難易度 Extreme で AI が使う'];
+      if (base) notes.push(`「${base.name}」のもの`);
+      head.append(text('span', '', `（${notes.join('。')}）`));
+      const row = text('div', 'cdSpinRow cdSignature');
+      moves.forEach((key) => row.append(text('span', 'main', SPECIAL_MOVES.find((m) => m.key === key).label)));
+      return [head, row];
     }
 
     /**
@@ -910,6 +975,11 @@
     /** スタート画面の時間帯（'day'｜'night'）の表示。 */
     setSession(level) {
       this.el.sessionOpts.forEach((el) => el.classList.toggle('on', el.dataset.level === level));
+    }
+
+    /** スタート画面の視点（'third'｜'first'）の表示。 */
+    setView(level) {
+      this.el.viewOpts.forEach((el) => el.classList.toggle('on', el.dataset.level === level));
     }
 
     /** スタート画面の天候（にわか雨あり／なし）の表示。 */
@@ -1263,6 +1333,132 @@
         dots.push(clear);
       }
       this.el.lsProgress.replaceChildren(...dots);
+    }
+
+    /* ------------------------------------------------ トーナメント */
+
+    /**
+     * スタート画面のトーナメントの入口と、トーナメント表のボタンを配線する（main.js から一度だけ呼ぶ）。
+     * キーボード側（O／Space／Esc）は input.js が同じハンドラを呼ぶ。
+     * @param {{onOpen:Function, onPlay:Function, onBack:Function}} handlers
+     */
+    buildTournament(handlers) {
+      this.el.tournamentBtn.addEventListener('click', () => handlers.onOpen());
+      this.el.tmPlay.addEventListener('click', () => handlers.onPlay());
+      this.el.tmBack.addEventListener('click', () => handlers.onBack());
+    }
+
+    /**
+     * 設定（#menuBody）を隠してトーナメント表を出す。組み合わせ・結果は tournament.js の t をそのまま描く。
+     * @param {object} t RallyOne.tournament.createTournament() の結果
+     * @param {{games:number, sets:number, level:string}} format いまの試合の長さとCPUの強さ（見出しに添える）
+     */
+    showTournament(t, format) {
+      this.el.menuBody.style.display = 'none';
+      this.el.tossChoice.classList.remove('on'); // 前の試合のトスの選択が残っていても隠す
+      this.el.start.classList.add('lessons'); // 説明文を畳む（レッスン一覧と同じ）
+      this.el.tournamentMenu.classList.add('on');
+      this.renderTournament(t, format);
+    }
+
+    hideTournament() {
+      this.el.start.classList.remove('lessons');
+      this.el.tournamentMenu.classList.remove('on');
+      this.el.menuBody.style.display = '';
+    }
+
+    /** @param {object} t @param {{games:number, sets:number, level:string}} format */
+    renderTournament(t, format) {
+      const games = MATCH_FORMATS.GAMES.find((f) => f.key === format.games);
+      const sets = MATCH_FORMATS.SETS.find((f) => f.key === format.sets);
+      const level = this.el.diffOpts.find((el) => el.dataset.level === format.level);
+      const info = [`${TOURNAMENT.SIZE}人のシングルス`, games && games.label, sets && sets.label,
+        level && `CPU ${level.querySelector('.optName').textContent.trim()}`].filter(Boolean).join(' · ');
+      this.el.tmHead.replaceChildren(TOURNAMENT.NAME, text('span', '', info));
+
+      const entrantName = (e) => (e.you && pickOf(e.key) === CUSTOM ? 'YOU' : pickOf(e.key).name);
+      const kitOf = (e) => ROSTER.find((r) => r.key === (e.you ? 'you' : 'cpu')).kit;
+      const entrantRow = (index, m, side) => {
+        const row = text('div', 'tmRow');
+        if (index == null) {
+          row.classList.add('tbd');
+          row.append(text('span', 'tmName', '—'));
+          return row;
+        }
+        const e = t.entrants[index];
+        const face = text('span', 'faceBox');
+        setPortrait(face, pickOf(e.key), kitOf(e));
+        row.append(face, text('span', 'tmName', entrantName(e)));
+        if (e.you) row.classList.add('you');
+        if (m.winner != null) {
+          row.classList.add(m.winner === index ? 'win' : 'lose');
+          row.append(text('span', 'tmSets', m.sets.map((s) => s[side]).join(' ')));
+        }
+        return row;
+      };
+      // 列＝回戦。まだ組まれていない回戦は「—」の枠だけ並べる（表の形を最初から見せる）
+      const columns = TOURNAMENT.ROUNDS.map((_, r) => {
+        const col = text('div', 'tmCol');
+        const count = TOURNAMENT.SIZE / 2 ** (r + 1);
+        for (let i = 0; i < count; i++) {
+          const m = t.rounds[r] && t.rounds[r][i];
+          const box = text('div', 'tmMatch');
+          if (m && t.status === 'playing' && r === t.round && (m.a === 0 || m.b === 0)) box.classList.add('next');
+          box.append(entrantRow(m ? m.a : null, m || {}, 'a'), entrantRow(m ? m.b : null, m || {}, 'b'));
+          col.append(box);
+        }
+        return col;
+      });
+      const champCol = text('div', 'tmCol champ');
+      const champBox = text('div', 'tmMatch');
+      champBox.append(entrantRow(t.champion, { winner: t.champion, sets: [] }, 'a'));
+      champCol.append(champBox);
+      // 回戦の見出しは表の上に1行で並べる（列の中に入れると、試合の縦の並びに合わせてずれる）
+      const heads = TOURNAMENT.ROUNDS.map((_, r) => text('div', 'tmRound', roundName(r)))
+        .concat([text('div', 'tmRound', '優勝')]);
+      this.el.tmBracket.replaceChildren(...heads, ...columns, champCol);
+
+      // 下の札：次の相手／優勝／敗退
+      const next = this.el.tmNext;
+      next.className = t.status;
+      if (t.status === 'playing') {
+        const m = t.rounds[t.round].find((x) => x.a === 0 || x.b === 0);
+        const opp = pickOf(t.entrants[m.a === 0 ? m.b : m.a].key);
+        const face = text('span', 'faceBox');
+        setPortrait(face, opp, 'CPU');
+        const body = text('div', 'tmNextBody');
+        body.append(
+          text('div', 'tmKicker', `${roundName(t.round)}の相手`),
+          text('div', 'tmOpp', `${opp.name}`),
+          text('div', 'tmType', opp.type),
+          text('div', 'tmText', opp.text),
+        );
+        next.replaceChildren(face, body);
+      } else {
+        const champ = pickOf(t.entrants[t.champion].key);
+        const lostAt = t.rounds.findIndex((round) => round.some((m) => (m.a === 0 || m.b === 0) && m.winner !== 0));
+        const body = text('div', 'tmNextBody');
+        body.append(t.status === 'champion'
+          ? text('div', 'tmOpp', `🏆 優勝！ ${TOURNAMENT.NAME} チャンピオン`)
+          : text('div', 'tmOpp', `${roundName(lostAt)}で敗退 — 優勝は ${champ.name}`));
+        next.replaceChildren(body);
+      }
+      this.el.tmPlay.firstChild.textContent = t.status === 'playing' ? '試合開始' : 'スタート画面へ';
+      // 終わった後は「スタート画面へ」1つだけ（Esc でも同じく戻る）
+      this.el.tmBack.hidden = t.status !== 'playing';
+    }
+
+    /**
+     * 試合画面の右上（CPUの強さの下）に、トーナメントの何回戦かを出す。null なら消す。
+     * @param {string|null} label
+     */
+    setTournamentRound(label) {
+      this.el.tourRound.textContent = label ? `${TOURNAMENT.NAME} · ${label}` : '';
+    }
+
+    /** 試合後のスタッツ画面の決定ボタンの文言（トーナメント中は「トーナメント表へ」）。 */
+    setMatchStatsAction(label) {
+      this.el.msCloseLabel.textContent = label;
     }
 
     /**

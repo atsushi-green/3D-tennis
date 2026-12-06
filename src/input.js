@@ -71,6 +71,12 @@
    */
   const SESSION_KEYS = ['KeyN'];
   const RAIN_KEYS = ['KeyR'];
+  /**
+   * 視点（三人称⇔一人称）を切り替える。スタート画面でも試合中（シングルス・ダブルスとも）でも
+   * 同じキー。文字キーは試合中のどこかで埋まっている（F はダブルスの立ち位置の指示）ので、
+   * どの局面でも空いている Tab にする（ブラウザのフォーカス移動は SWALLOW で止める）。
+   */
+  const VIEW_KEYS = ['Tab'];
   /** スタート画面でのみ有効。試合の長さ：L（Length）＝ゲーム数、M（Match）＝セット数を順に切り替える。 */
   const GAMES_KEYS = ['KeyL'];
   const SETS_KEYS = ['KeyM'];
@@ -104,8 +110,15 @@
   const LESSON_BACK = ['Escape', 'Backspace'];
   const NEXT_LESSON = ['KeyN'];
   const BACK_TO_MENU = ['Escape'];
+  /**
+   * トーナメントモード。スタート画面の O でトーナメント表を開き、表の中は Space/Enter で次の試合
+   * （終わっていればスタート画面へ）、Esc でやめて設定へ戻る（O＝tOurnament。どの局面でも空いている）。
+   */
+  const OPEN_TOURNAMENT = ['KeyO'];
+  const TOURNAMENT_PLAY = ['Space', 'Enter'];
+  const TOURNAMENT_BACK = ['Escape', 'Backspace'];
   /** ブラウザのスクロールを止めたいキー */
-  const SWALLOW = MOVE_LEFT.concat(MOVE_RIGHT, MOVE_UP, MOVE_DOWN, SWING_CODES, SKIP_REPLAY);
+  const SWALLOW = MOVE_LEFT.concat(MOVE_RIGHT, MOVE_UP, MOVE_DOWN, SWING_CODES, SKIP_REPLAY, VIEW_KEYS);
 
   class Input {
     constructor() {
@@ -122,13 +135,15 @@
      *   onStandNet:Function, onStandBack:Function,
      *   onSelectDifficulty:Function, onSelectSurface:Function, onSelectStyle:Function,
      *   onToggleGuide:Function, onCycleSpecials:Function, onCycleFirstServe:Function,
-     *   onToggleSession:Function, onToggleRain:Function, onCycleGames:Function, onCycleSets:Function,
+     *   onToggleSession:Function, onToggleRain:Function, onToggleView:Function, onCycleGames:Function, onCycleSets:Function,
      *   onSelectToss:Function, isAwaitingToss:Function,
      *   onSkipReplay:Function, isStarted:Function,
      *   isMatchStatsOpen:Function, onCloseMatchStats:Function,
      *   onOpenPractice:Function, isLessonMenuOpen:Function, onLessonCursor:(step:number)=>void,
      *   onLessonStart:Function, onLessonBack:Function,
-     *   isPracticing:Function, onNextLesson:Function, onBackToMenu:Function}} handlers
+     *   isPracticing:Function, onNextLesson:Function, onBackToMenu:Function,
+     *   onOpenTournament:Function, isTournamentOpen:Function, onTournamentPlay:Function,
+     *   onTournamentBack:Function}} handlers
      */
     attach(handlers) {
       addEventListener('keydown', (e) => {
@@ -145,6 +160,16 @@
             if (LESSON_MOVE[e.code]) handlers.onLessonCursor(LESSON_MOVE[e.code]);
             else if (LESSON_START.indexOf(e.code) !== -1) handlers.onLessonStart();
             else if (LESSON_BACK.indexOf(e.code) !== -1) handlers.onLessonBack();
+            return;
+          }
+          // トーナメント表を開いている間も、表の操作だけ
+          if (handlers.isTournamentOpen()) {
+            if (TOURNAMENT_PLAY.indexOf(e.code) !== -1) handlers.onTournamentPlay();
+            else if (TOURNAMENT_BACK.indexOf(e.code) !== -1) handlers.onTournamentBack();
+            return;
+          }
+          if (OPEN_TOURNAMENT.indexOf(e.code) !== -1) {
+            handlers.onOpenTournament();
             return;
           }
           if (OPEN_PRACTICE.indexOf(e.code) !== -1) {
@@ -166,6 +191,7 @@
           else if (FIRST_SERVE_KEYS.indexOf(e.code) !== -1) handlers.onCycleFirstServe();
           else if (SESSION_KEYS.indexOf(e.code) !== -1) handlers.onToggleSession();
           else if (RAIN_KEYS.indexOf(e.code) !== -1) handlers.onToggleRain();
+          else if (VIEW_KEYS.indexOf(e.code) !== -1) handlers.onToggleView();
           else if (GAMES_KEYS.indexOf(e.code) !== -1) handlers.onCycleGames();
           else if (SETS_KEYS.indexOf(e.code) !== -1) handlers.onCycleSets();
           else handlers.onStart();
@@ -185,6 +211,10 @@
             handlers.onBackToMenu();
             return;
           }
+        }
+        if (VIEW_KEYS.indexOf(e.code) !== -1) {
+          handlers.onToggleView();
+          return;
         }
         // ポイント間のリプレイをスキップする合図。リプレイ中でなければ何もしない
         // （world.js#skipReplay() 参照）。Space は試合中この用途にしか使わない。

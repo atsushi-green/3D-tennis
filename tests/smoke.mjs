@@ -8,7 +8,7 @@ import vm from 'node:vm';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.join(HERE, '..', 'src');
-const FILES = ['config.js', 'math.js', 'physics.js', 'scoring.js', 'ai.js', 'game.js'];
+const FILES = ['config.js', 'math.js', 'physics.js', 'scoring.js', 'tournament.js', 'ai.js', 'game.js'];
 
 const sandbox = { window: {}, Math, console, Object, Set, Array, JSON, performance };
 sandbox.globalThis = sandbox;
@@ -17,11 +17,21 @@ for (const f of FILES) {
   vm.runInContext(fs.readFileSync(path.join(SRC, f), 'utf8'), sandbox, { filename: f });
 }
 const R = sandbox.window.RallyOne;
+/**
+ * swingCharge を直接決めたテスト用：止まって溜めたときと同じ時間だけキーを押していたことにする
+ * （ドロップ／ディップは溜め量ではなく押していた時間で決まる。config の DROP.MAX_HOLD 参照）。
+ */
+const heldAsCharged = (g) => {
+  g.you.holdTime = g.you.swingHold = g.you.swingCharge * R.config.CHARGE.MAX_TIME;
+};
+// ボールボーイの片付け（決まった球を拾い終えるまで次のポイントを待たせる）は、ほかのテストが前提に
+// している「ポイント間は TIMING.NEXT_POINT」を崩すので、既定では切っておく。ボールボーイのテストでだけ入れる
+R.config.OFFICIALS.BALLKID.PICKUP.ENABLED = false;
 
 let fail = 0;
 const ok = (cond, msg) => { if (!cond) { console.log('  FAIL:', msg); fail++; } };
 
-ok(Object.keys(R).sort().join(',') === 'Game,ai,config,math,physics,scoring',
+ok(Object.keys(R).sort().join(',') === 'Game,ai,config,math,physics,scoring,tournament',
   `namespace: ${Object.keys(R).sort().join(',')}`);
 
 // --- scoring ---
@@ -35,6 +45,34 @@ ok(pointLabel(3, 3) === '40' && pointLabel(4, 3) === 'Ad' && pointLabel(3, 4) ==
   for (let g = 0; g < 4; g++) for (let p = 0; p < 4; p++) m.awardPoint('you');
   for (let p = 0; p < 3; p++) m.awardPoint('you');
   ok(m.awardPoint('you').type === 'set', 'set at 6');
+}
+
+// --- 主審のスコアコール：サーバーの得点が先、並べば all、40-40 以降は Deuce／Advantage ---
+{
+  const { umpireCall } = R.scoring;
+  const m = new Match();
+  const say = (w, server = 'cpu') => umpireCall(m, m.awardPoint(w), server);
+  ok(say('you') === 'Love Fifteen', 'receiver wins the first point: Love Fifteen');
+  ok(say('cpu') === 'Fifteen all', 'Fifteen all');
+  ok(say('cpu') === 'Thirty Fifteen', 'server score first: Thirty Fifteen');
+  ok(say('you') === 'Thirty all' && say('you') === 'Thirty Forty', 'Thirty all, Thirty Forty');
+  ok(say('cpu') === 'Deuce', '40-40 is Deuce');
+  ok(say('cpu') === 'Advantage server' && say('you') === 'Deuce', 'Advantage server, back to Deuce');
+  ok(say('you') === 'Advantage receiver', 'Advantage receiver');
+  ok(say('you') === 'Game. One game to love', 'game call with the game count: One game to love');
+  for (let p = 0; p < 3; p++) m.awardPoint('cpu');
+  ok(say('cpu') === 'Game. One game all', 'One game all');
+  for (let p = 0; p < 3; p++) m.awardPoint('cpu');
+  ok(say('cpu') === 'Game. Two games to one', 'Two games to one');
+  m.games.you = m.games.cpu = R.config.RULES.SET_GAMES - 1;
+  for (let p = 0; p < 3; p++) m.awardPoint('you');
+  say('you');
+  for (let p = 0; p < 3; p++) m.awardPoint('cpu');
+  const tb = say('cpu');
+  ok(/games all\. Tiebreak$/.test(tb), `entering the tiebreak is called, got ${tb}`);
+  ok(say('you') === 'One, Zero' && say('cpu') === 'One all', 'tiebreak points: leader first, then all');
+  ok(umpireCall(m, { type: 'set', matchOver: false }, 'you') === 'Game and set', 'Game and set');
+  ok(umpireCall(m, { type: 'set', matchOver: true }, 'you') === 'Game, set and match', 'Game, set and match');
 }
 
 // --- タイブレーク：6-6でゲーム数が並んだら、通常ゲームの代わりにタイブレークに入る ---
@@ -544,14 +582,21 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   ok(frames * (1 / 60) < 0.35, `and that comes soon after releasing: ${(frames / 60).toFixed(2)}s`);
   ok(g.trail[0].y <= SERVE.CONTACT_Y + 1e-9 && g.trail[0].y > SERVE.CONTACT_Y - 0.03,
     `the trail starts at the racket's reach (CONTACT_Y), y=${g.trail[0].y}`);
-  // 跳躍の頂点がちょうど当たる瞬間に来る（頂点を過ぎてから当たると、ラケットが球の下を通って見える）
+  // 当たる瞬間に、体がちょうど跳ぶ高さ（＝ラケットが打点に届く高さ）を通る。体は実際の重力で
+  // 飛ぶ：離してから当たるまで（SWING_T）は頂点まで上がる時間より短いので、離した瞬間に踏み切って
+  // 上がっている途中で当てる（頂点を過ぎてから当てると、ラケットが球の下を通って見える）
   const L = g.you.leap;
   ok(L && L.kind === 'serve' && Math.abs(L.reach - SERVE.CONTACT_Y) < 1e-6,
     `the server jumps into the ball, leap=${JSON.stringify(L)}`);
-  const pastPeak = L && (L.span - L.t) - L.rise * L.span;
-  ok(L && pastPeak >= -1e-9 && pastPeak <= 1 / 60 + 1e-9,
-    `the jump peaks at the moment of contact (within the contact frame), ${pastPeak}s past the peak`);
-  ok(L.rise * L.span <= P.SERVE_LEAP_RISE_T + 1e-9, 'the take-off is no longer than SERVE_LEAP_RISE_T');
+  const G = R.config.PHYSICS.REAL_G;
+  const hitAt = L.rise * L.span - L.t0; // 踏み切ってから当たるまで
+  const bodyAtHit = L.v0 * hitAt - G * hitAt * hitAt / 2;
+  ok(Math.abs(bodyAtHit - L.lift) < 1e-9 && L.lift === R.config.SWING.SERVE_JUMP_H,
+    `the body is at the full jump height at contact, got ${bodyAtHit} vs ${L.lift}`);
+  ok(L.v0 / G >= hitAt - 1e-9, `and has not passed the top yet (top ${(L.v0 / G).toFixed(3)}s, hit ${hitAt.toFixed(3)}s)`);
+  ok(L.span >= L.t0 + 2 * L.v0 / G - 1e-9, `and the clock lasts until it lands (${(L.t0 + 2 * L.v0 / G).toFixed(3)}s)`);
+  ok(L.rise * L.span <= Math.max(P.SERVE_LEAP_RISE_T, Math.sqrt(2 * L.lift / G)) + 1e-9,
+    'the take-off is no earlier than it needs to be');
 }
 
 // --- 振り終わる前にトスが跳ばずに届く高さより下へ落ちる（離すのが遅すぎた）なら、その高さで打つ ---
@@ -1520,6 +1565,64 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   }
 }
 
+// --- 足さばきの自動補正（PLAYER.FOOTWORK）：溜めていて移動キーを押していなければ、打つ直前に、手の
+//     届く範囲をほんの少しだけ外れて通る球へ小さく寄って打てる（最後のひと調整だけ）。球がまだ遠い間・
+//     ひと調整では足りない球・移動キーを押している間・溜めていない間は寄らない ---
+{
+  const FW = R.config.PLAYER.FOOTWORK;
+  const onBefore = FW.ON;
+  // 横に REACH×mult 離れたところを通る球（自陣で1回弾んで、腰の高さで横を抜ける）を、
+  // 3m 手前で離して打ちにいく。寄った量と、当たったかを返す。
+  const pass = (mult, { on = true, input = { moveX: 0, moveZ: 0, lob: false }, charge = true } = {}) => {
+    FW.ON = on;
+    const g = new R.Game({ input, hooks: noHooks });
+    g.start();
+    g.windStrength = 0;
+    g.setWindVector();
+    g.phase = 'rally';
+    Object.assign(g.you, { x: 0, z: -11.5, vx: 0, vz: 0 });
+    const L = R.config.PLAYER.REACH * g.reachMult() * mult;
+    Object.assign(g.ball, {
+      live: true, last: 'cpu', x: -L, y: 1.0, z: -4, px: -L, py: 1.0, pz: -4,
+      vx: 0, vy: 0, vz: -16, bounces: 0, sinceBounce: null, spin: 'flat',
+    });
+    if (charge) g.chargeStart();
+    let released = false;
+    let maxShift = 0;
+    let earlyShift = 0; // 球が届くまでまだ LEAD_T より十分ある間に寄った量（大きく寄るのは手動）
+    for (let i = 0; i < 120; i++) {
+      if (charge && !released && Math.hypot(g.ball.x - g.you.x, g.ball.z - g.you.z) < 3) {
+        g.chargeRelease();
+        released = true;
+      }
+      const early = Math.abs(g.ball.z - g.you.z) > -g.ball.vz * (FW.LEAD_T + 0.1);
+      g.update(1 / 60);
+      maxShift = Math.max(maxShift, -g.you.x * Math.sign(L));
+      if (early) earlyShift = maxShift;
+      if (g.ball.last === 'you') return { hit: true, shift: maxShift, earlyShift };
+      if (g.phase !== 'rally') break;
+    }
+    return { hit: false, shift: maxShift, earlyShift };
+  };
+  const inside = pass(0.7);
+  ok(inside.hit && inside.shift === 0, `a ball already well inside the reach needs no step, got ${JSON.stringify(inside)}`);
+  for (const mult of [1.03, 1.12]) {
+    const off = pass(mult, { on: false });
+    const on = pass(mult);
+    ok(!off.hit, `without the assist a ball at reach x${mult} is missed, got ${JSON.stringify(off)}`);
+    ok(on.hit && on.shift > 0 && on.shift < R.config.PLAYER.REACH * (FW.OUTER - FW.INNER) + 0.05,
+      `with the assist the player steps toward a ball at reach x${mult} and hits it, got ${JSON.stringify(on)}`);
+    ok(on.earlyShift === 0, `the step only comes in the last moment before contact, got ${JSON.stringify(on)}`);
+  }
+  const far = pass(FW.OUTER + 0.15);
+  ok(!far.hit && far.shift === 0, `a ball beyond REACH x OUTER is left to the player to run for, got ${JSON.stringify(far)}`);
+  const steering = pass(1.2, { input: { moveX: 0, moveZ: -1, lob: false } });
+  ok(steering.shift === 0, `no sideways assist while a move key is held, got ${JSON.stringify(steering)}`);
+  const idle = pass(1.2, { charge: false });
+  ok(idle.shift === 0, `no assist while not committed to a swing, got ${JSON.stringify(idle)}`);
+  FW.ON = onBefore;
+}
+
 // --- ロブの頂点の高さは球種（実効重力）で変わらない ---
 // (退行テスト: 以前はスライスでロブを打つと、重力が軽いぶん同じ飛翔時間で頂点が 3.2m
 //  （フラットは 4.2m）しか上がらない平たい球になり、コートの中ほどで叩かれていた)
@@ -1533,7 +1636,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g.phase = 'rally';
     g.you.x = 0; g.you.z = -11;
     g.ball.x = 0.3; g.ball.y = 1.0; g.ball.z = -11; g.ball.bounces = 1;
-    g.you.swingCharge = 0;
+    g.you.swingCharge = 0; heldAsCharged(g);
     g.you.chargeSpin = spin;
     g.hit('you');
     const grav = R.physics.spinGravity(g.ball.spin);
@@ -1564,9 +1667,10 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
 // --- 溜めの強弱が体感できる差になっている（初速・深さ・演出）---
 // 「溜めても変わった気がしない」という退行を防ぐため、最低限の差を数値で固定する。
 {
-  const hitWith = (charge) => {
+  const hitWith = (charge, spin = 'flat') => {
     const g = new R.Game({ input: fakeInput, hooks: noHooks });
     g.start();
+    g.you.chargeSpin = spin;
     // 溜めの差だけを見るので無風にする（滞空の長い溜めなしの球ほど追い風／向かい風で深さが変わる）
     g.windStrength = 0;
     g.setWindVector();
@@ -1574,7 +1678,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g.you.x = 0; g.you.z = -5;
     g.ball.x = 0.3; g.ball.y = 1.0; g.ball.z = -5;
     g.ball.bounces = 1; // 既にバウンド済みの通常のグラウンドストローク（ボレー扱いにしない）
-    g.you.swingCharge = charge;
+    g.you.swingCharge = charge; heldAsCharged(g);
     g.hit('you');
     return {
       speed: Math.hypot(g.ball.vx, g.ball.vy, g.ball.vz),
@@ -1588,17 +1692,33 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
 
   ok(fullShot.speed > tapShot.speed * 2.1,
     `full charge should be at least 110% faster: tap=${tapShot.speed.toFixed(1)} full=${fullShot.speed.toFixed(1)}`);
-  ok(fullShot.landing.z > tapShot.landing.z + 4.5,
-    `full charge should land clearly deeper: tap=${tapShot.landing.z.toFixed(1)} full=${fullShot.landing.z.toFixed(1)}`);
+  // 深さは1本ごとにばらつく（SHOT.DRIVE_Z_SPREAD。フラットはさらに荒れる）ので平均で比べる
+  const avgZ = (charge) => {
+    let sum = 0;
+    for (let i = 0; i < 20; i++) sum += hitWith(charge).landing.z;
+    return sum / 20;
+  };
+  const tapZ = avgZ(0);
+  const fullZ = avgZ(1);
+  ok(fullZ > tapZ + 4.5,
+    `full charge should land clearly deeper: tap=${tapZ.toFixed(1)} full=${fullZ.toFixed(1)}`);
   ok(fullShot.impact > tapShot.impact,
     `full charge should have a longer impact effect: tap=${tapShot.impact} full=${fullShot.impact}`);
   ok(fullShot.power === 1 && tapShot.power === 0,
     `impactPower carries the charge for the FX layer: tap=${tapShot.power} full=${fullShot.power}`);
 
-  // 深く打ってもコート内に収まること（アウトばかりになっていないか）
-  let out = 0;
-  for (let i = 0; i < 100; i++) if (hitWith(1).landing.z > HALF_L) out++;
-  ok(out === 0, `full-charge shots should still land in: ${out}/100 went long`);
+  // 深く打ってもコート内に収まること（アウトばかりになっていないか）。フラットだけは
+  // 深さが荒れる（SPIN.GROUND.DEPTH_SPREAD_MULT）ので、ときどきベースラインを越える。
+  const longRate = (spin) => {
+    let out = 0;
+    for (let i = 0; i < 300; i++) if (hitWith(1, spin).landing.z > HALF_L) out++;
+    return out / 300;
+  };
+  ok(longRate('top') === 0 && longRate('slice') === 0,
+    'full-charge topspin and slice shots always land in');
+  const flatLong = longRate('flat');
+  ok(flatLong > 0 && flatLong < 0.12,
+    `a full-charge flat goes long now and then, but not usually: ${(flatLong * 100).toFixed(1)}%`);
 }
 
 // --- 振り出すタイミングでコースがずれる（早い=引っ張る／遅い=流れる、フォアとバックで逆） ---
@@ -1807,7 +1927,8 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     `aiming with the arrow keys alone stays inside the safe zone: aim=${R.config.SHOT.AIM_X} risk from ${RISK_FROM_X}`);
   // 流し側（右利きのフォアなら world -x）へ振り切ったときの散らばり。符号は利き手で
   // 変わるので、ラインを割ったかどうかは絶対値で見る。
-  ok(Math.abs(full.max - full.min) <= RISK_SPREAD * 2 + 1e-9
+  // （何も押していなければフラット＝球種の荒れ方 SPIN.GROUND.RISK_MULT.flat が掛かる）
+  ok(Math.abs(full.max - full.min) <= RISK_SPREAD * R.config.SPIN.GROUND.RISK_MULT.flat * 2 + 1e-9
     && Math.max(Math.abs(full.min), Math.abs(full.max)) > HALF_W,
     `the spread at the edge is what puts it out: ${full.min.toFixed(2)}〜${full.max.toFixed(2)} (line ${HALF_W.toFixed(2)})`);
 
@@ -1960,7 +2081,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   }
   {
     const g = charging(true);
-    g.you.chargeTime = R.config.CHARGE.MAX_TIME; // しっかり溜めた＝スマッシュの条件
+    g.you.chargeTime = R.config.CHARGE.MAX_TIME; g.you.holdTime = g.you.chargeTime; // しっかり溜めた＝スマッシュの条件
     g.ball.bounces = 0;
     g.ball.y = R.config.PLAYER.SMASH_MIN_Y + 0.3;
     g.ball.z = g.you.z + 0.5;
@@ -2551,7 +2672,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g.phase = 'rally';
     g.you.x = 0; g.you.z = -5;
     g.ball.x = 0.3; g.ball.y = SMASH_MIN_Y + 0.2; g.ball.z = -5;
-    g.you.swingCharge = SMASH_MIN_CHARGE + 0.1;
+    g.you.swingCharge = SMASH_MIN_CHARGE + 0.1; heldAsCharged(g);
     g.hit('you');
     ok(g.you.stroke === 'smash', `high + charged ball becomes a smash, got ${g.you.stroke}`);
     const landing = R.physics.predictLanding(g.ball);
@@ -2569,7 +2690,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g.you.x = 0; g.you.z = -5;
     g.ball.x = 0.3; g.ball.y = SMASH_MIN_Y + 0.2; g.ball.z = -5;
     g.ball.bounces = 1;
-    g.you.swingCharge = SMASH_MIN_CHARGE - 0.1;
+    g.you.swingCharge = SMASH_MIN_CHARGE - 0.1; heldAsCharged(g);
     g.hit('you');
     ok(g.you.stroke === 'forehand' || g.you.stroke === 'backhand',
       `not enough charge -> falls back to a plain forehand/backhand, got ${g.you.stroke}`);
@@ -2583,7 +2704,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g.you.x = 0; g.you.z = -5;
     g.ball.x = 0.3; g.ball.y = SMASH_MIN_Y - 0.5; g.ball.z = -5;
     g.ball.bounces = 1;
-    g.you.swingCharge = 1;
+    g.you.swingCharge = 1; heldAsCharged(g);
     g.hit('you');
     ok(g.you.stroke === 'forehand' || g.you.stroke === 'backhand',
       `low ball -> falls back to a plain forehand/backhand even at full charge, got ${g.you.stroke}`);
@@ -2596,7 +2717,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g.phase = 'rally';
     g.you.x = 0; g.you.z = -5;
     g.ball.x = 0.3; g.ball.y = SMASH_MIN_Y + 0.2; g.ball.z = -5;
-    g.you.swingCharge = 1;
+    g.you.swingCharge = 1; heldAsCharged(g);
     g.hit('you');
     const smashSpeed = Math.hypot(g.ball.vx, g.ball.vy, g.ball.vz);
 
@@ -2606,7 +2727,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g2.you.x = 0; g2.you.z = -5;
     g2.ball.x = 0.3; g2.ball.y = 1; g2.ball.z = -5;
     g2.ball.bounces = 1; // 既にバウンド済みの通常のグラウンドストローク（ボレー扱いにしない）
-    g2.you.swingCharge = 1; // フル溜めの通常打（スマッシュ対象外の高さ）
+    g2.you.swingCharge = 1; heldAsCharged(g2); // フル溜めの通常打（スマッシュ対象外の高さ）
     g2.hit('you');
     const fullDriveSpeed = Math.hypot(g2.ball.vx, g2.ball.vy, g2.ball.vz);
 
@@ -2627,7 +2748,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g.phase = 'rally';
     g.you.x = 0; g.you.z = playerZ;
     g.ball.x = ballXOffset; g.ball.y = 1.0; g.ball.z = playerZ; g.ball.bounces = bounces;
-    g.you.swingCharge = 0; // ボレーは溜めなしでも成立するはず（溜めに依存しない）
+    g.you.swingCharge = 0; heldAsCharged(g); // ボレーは溜めなしでも成立するはず（溜めに依存しない）
     g.hit('you');
     return g;
   };
@@ -2663,7 +2784,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
         const g = new R.Game({ input: fakeInput, hooks: noHooks });
         g.you.x = 0;
         g.ball.x = ballXOffset;
-        g.you.swingCharge = charge;
+        g.you.swingCharge = charge; heldAsCharged(g);
         return g.playerShot('volley-forehand');
       };
 
@@ -2792,7 +2913,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g.lastBallOwnerSeen = null;
     for (let i = 0; i < 10; i++) g.update(1 / 60); // サーブ待ちのフレーム
     g.chargeStart('flat');
-    g.you.chargeTime = 0.5;
+    g.you.chargeTime = 0.5; g.you.holdTime = g.you.chargeTime;
     for (let i = 0; i < 5; i++) g.update(1 / 60); // トスが上がる
     g.chargeRelease();
     // 当たるのはトスがラケットの届く高さに来たとき（物理の刻みの中）。反応遅延はその次の
@@ -3167,7 +3288,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     bounces: 0, spin: 'flat', wind: 0,
   });
   g.chargeStart('flat');
-  g.you.chargeTime = 0.6; // スマッシュに必要な溜め（PLAYER.SMASH_MIN_CHARGE 以上）
+  g.you.chargeTime = 0.6; g.you.holdTime = g.you.chargeTime; // スマッシュに必要な溜め（PLAYER.SMASH_MIN_CHARGE 以上）
   g.chargeRelease();
   g.update(1 / 60);
   ok(g.ball.last === 'you', 'precondition: the high ball was actually hit');
@@ -3224,11 +3345,15 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   let minUses = Infinity;
   let maxUses = -Infinity;
   let maxTimers = 0;
+  // 試合が決まると次の試合でスタッツが0に戻るので、最後の1フレームではなく途中の最大で見る
+  // （600秒の区切りが試合と試合の合間に重なると、最後だけ見たら0になる）
+  let progressed = 0;
   const counts = () => R.config.SPECIAL_MOVES.map((m) => g.usesLeft(m.key));
   for (let i = 0; i < 60 * 600; i++) {
     if (g.phase === 'serve' && g.server === 'you') tap(g);
     if (g.phase === 'rally' && i % 6 === 0) tap(g);
     g.update(1 / 60);
+    progressed = Math.max(progressed, g.stats.you.specials + g.matchStats.points);
     maxTimers = Math.max(maxTimers, g.timers.length);
     counts().forEach((n) => {
       minUses = Math.min(minUses, n);
@@ -3241,7 +3366,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   // 「セット決着の2本」に加えて3本までは正常。
   ok(maxTimers <= 3, `timers do not leak with specials on: at most ${maxTimers} pending at once`);
   ok(minUses >= 0, `the per-move use count never goes negative: ${minUses}`);
-  ok(g.stats.you.specials + g.matchStats.points > 0, 'the match actually progressed');
+  ok(progressed > 0, 'the match actually progressed');
   ok(maxUses <= R.config.SPECIAL.USES_PER_GAME,
     `and never exceeds the per-game cap: ${maxUses}`);
 }
@@ -3837,13 +3962,20 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       `the partner's "stay back" order does not drag you back too, z=${g.you.z}`);
   }
 
-  // サーブ前でなければ（ラリー中）R/F は何もしない。シングルスでも何もしない
+  // ラリー中・ポイント間の R/F はその場では動かさないが、覚えておいて次のポイントの構えから効く
+  // （退行テスト：以前はサーブ待ち以外の R/F を黙って捨てていたので「効かない」ように見えた）。
+  // シングルスでは何もしない
   {
-    const { g } = setup('youMate');
+    const { g, calls } = setup('youMate');
     g.phase = 'rally';
     g.you.x = 1.234; g.you.z = -5.678;
     g.setYouFormation('back');
-    ok(near(g.you.z, -5.678) && g.youFormation === 'net', `R/F do nothing during a rally, z=${g.you.z}`);
+    ok(near(g.you.z, -5.678), `R/F do not teleport you during a rally, z=${g.you.z}`);
+    ok(g.youFormation === 'back' && calls.some((c) => c.startsWith('自分:次のポイントから')),
+      `but the order is kept and acknowledged, calls=${calls}`);
+    g.phase = 'over';
+    g.newPoint(); // 得点は動かしていない＝同じ並びでもう一度（パートナーのサーブ）
+    ok(near(g.you.z, DOUBLES.BACK_Z_YOU), `the order takes effect at the next point, z=${g.you.z}`);
 
     const s = new R.Game({ input: fakeInput, hooks: noHooks });
     s.start(false);
@@ -4173,11 +4305,12 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       'and covers more court');
     ok(ex.CPU_REFLEX_REACH / hard.CPU_REFLEX_REACH <= ex.CPU_REACH / hard.CPU_REACH,
       'with the reflex range raised no faster than the normal one (hard\'s rule: leave net winners possible)');
-    ok(ex.SPECIALS === true && ex.SPECIAL_ALL_MOVES === true,
-      'extreme turns on the AI specials, all of them');
+    ok(ex.SPECIALS === true && ex.SPECIAL_SIGNATURE === true && ex.SPECIAL_WITHOUT_PLAYER === true,
+      'extreme turns on the AI specials: each player\'s own moves, even when you equip none');
     ok(ex.SPECIAL_USES > hard.SPECIAL_USES && ex.SPECIAL_CHANCE > hard.SPECIAL_CHANCE,
       `and lets the AI use each one several times a game: ${ex.SPECIAL_USES}x at ${ex.SPECIAL_CHANCE}`);
-    ok(hard.SPECIAL_ALL_MOVES === false && hard.SPECIAL_USES === R.config.SPECIAL.USES_PER_GAME,
+    ok(hard.SPECIAL_SIGNATURE === false && hard.SPECIAL_WITHOUT_PLAYER === false
+      && hard.SPECIAL_USES === R.config.SPECIAL.USES_PER_GAME,
       'while hard keeps the seven-move, once-per-game budget it always had');
   }
 
@@ -4434,6 +4567,325 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     'the flat preset is multiplier 1 in both dimensions, matching the pre-spin behaviour exactly');
 }
 
+// --- 球種の性格づけ（SPIN.GROUND）：フラットは速く低く、トップスピンは高く越えて遅め、
+//     スライスはいちばん遅い。以前は重いぶん急に沈むトップスピンがネットぎりぎりを最短で
+//     通せて、フル溜めでいちばん速い上位互換になっていた（フラット114／トップ127km/h）。
+{
+  /** 人間がベースラインから1本打った直後の球速(km/h)と、ネット真上での高さ(m) */
+  const groundShot = (spin, charge) => {
+    const g = new R.Game({ input: { moveX: 0, moveZ: 0, lob: false }, hooks: noHooks });
+    g.start();
+    g.phase = 'rally';
+    g.serveInFlight = false;
+    g.you.x = 0.6; g.you.z = -HALF_L + 0.3;
+    Object.assign(g.ball, {
+      x: 0, y: 0.9, z: -HALF_L + 0.3, vx: 0, vy: 1, vz: -3,
+      bounces: 1, live: true, last: 'cpu', spin: 'flat', wind: 0, windZ: 0, curve: 0,
+    });
+    g.you.swingCharge = charge; heldAsCharged(g); g.you.chargeSpin = spin; g.you.chargeStroke = 'forehand';
+    g.hit('you');
+    const kmh = R.math.mpsToKmh(Math.hypot(g.ball.vx, g.ball.vz));
+    const tNet = -g.ball.z / g.ball.vz;
+    const b = { ...g.ball };
+    for (let t = 0; t < tNet; t += 1 / 240) R.physics.integrate(b, 1 / 240);
+    return { kmh, netY: b.y };
+  };
+  const median = (f) => {
+    const v = Array.from({ length: 9 }, f).sort((a, b) => a - b);
+    return v[4];
+  };
+  const kmh = (spin, charge) => median(() => groundShot(spin, charge).kmh);
+  const netY = (spin, charge) => median(() => groundShot(spin, charge).netY);
+  [0.3, 1].forEach((c) => {
+    ok(kmh('flat', c) > kmh('top', c) && kmh('top', c) > kmh('slice', c),
+      `charge ${c}: flat is the fastest, then topspin, then slice: ${kmh('flat', c).toFixed(0)} / ${kmh('top', c).toFixed(0)} / ${kmh('slice', c).toFixed(0)} km/h`);
+  });
+  ok(kmh('flat', 1) > kmh('top', 1) * 1.08,
+    `a full-charge flat is clearly faster than a full-charge topspin: ${kmh('flat', 1).toFixed(0)} vs ${kmh('top', 1).toFixed(0)} km/h`);
+  ok(netY('top', 1) > netY('flat', 1) + 0.2,
+    `a full-charge topspin clears the net much higher than a flat: ${netY('top', 1).toFixed(2)} vs ${netY('flat', 1).toFixed(2)} m`);
+}
+
+// --- 球種の荒れ方（SPIN.GROUND.RISK_MULT / DEPTH_SPREAD_MULT）：フラットは速いぶん荒れ、
+//     トップスピンは回転で落ちるので安定する。人間も CPU も同じ規則。
+{
+  const { CPU, SPIN, TIMING_AIM } = R.config;
+  // 人間：目一杯引きつけてライン際を狙ったときの左右の散らばり（ガイドに出す risk と同じ値）
+  const edgeRisk = (spin) => {
+    const g = new R.Game({ input: fakeInput, hooks: noHooks });
+    g.you.x = 0;
+    g.you.chargeSpin = spin;
+    g.you.swingCharge = 1; heldAsCharged(g); // 溜めなしのスライスはドロップショットになるので溜める
+    return g.playerShot('forehand', TIMING_AIM.NEUTRAL_WAIT_T - TIMING_AIM.FLOW_BAND_T, true).risk;
+  };
+  ok(edgeRisk('flat') > edgeRisk('slice') && edgeRisk('slice') > edgeRisk('top') && edgeRisk('top') > 0,
+    `going for the line, flat wanders most and topspin least: ${edgeRisk('flat').toFixed(2)} / ${edgeRisk('top').toFixed(2)} / ${edgeRisk('slice').toFixed(2)} m`);
+
+  // CPU：同じ1打を球種だけ変えて N 本打たせ、コートの外へ落ちた割合
+  const cpuOutRate = (spin, N = 600) => {
+    const saved = { ...CPU };
+    Object.assign(CPU, {
+      LOB_BASE: 0, LOB_VS_STRETCH: 0,
+      RALLY_FLAT_CHANCE: spin === 'flat' ? 1 : 0, CHANCE_FLAT_CHANCE: spin === 'flat' ? 1 : 0,
+      SPIN_TOP_SHARE: spin === 'top' ? 1 : 0,
+    });
+    let out = 0;
+    try {
+      for (let i = 0; i < N; i++) {
+        const g = new R.Game({ input: fakeInput, hooks: noHooks });
+        g.start();
+        g.phase = 'rally';
+        g.serveInFlight = false;
+        g.wind = 0; g.windZ = 0;
+        g.you.x = 0; g.you.z = -HALF_L;
+        g.cpu.x = 0; g.cpu.z = HALF_L - 0.5;
+        Object.assign(g.ball, {
+          x: 0.6, y: 0.9, z: HALF_L - 0.5, vx: 0, vy: 1, vz: 3,
+          bounces: 1, live: true, last: 'you', spin: 'flat', wind: 0, windZ: 0, curve: 0, shotSpeed: 20,
+        });
+        g.hit('cpu');
+        ok(g.ball.spin === spin, `precondition: the CPU hit a ${spin}, got ${g.ball.spin}`);
+        const land = R.physics.predictLanding(g.ball);
+        if (!land.net && (Math.abs(land.x) > HALF_W || Math.abs(land.z) > HALF_L)) out++;
+      }
+    } finally {
+      Object.assign(CPU, saved);
+    }
+    return out / N;
+  };
+  const outs = { flat: cpuOutRate('flat'), top: cpuOutRate('top'), slice: cpuOutRate('slice') };
+  ok(outs.flat > outs.top * 1.8 && outs.flat > outs.slice,
+    `the CPU misses more with flat than with spin: ${JSON.stringify(outs)}`);
+  // ラリーの球種の混ぜ方（RALLY_FLAT_CHANCE / SPIN_TOP_SHARE）で平均すると、荒れ方は以前（×1）と変わらない
+  const top = (1 - CPU.RALLY_FLAT_CHANCE) * CPU.SPIN_TOP_SHARE;
+  const mix = CPU.RALLY_FLAT_CHANCE * SPIN.GROUND.RISK_MULT.flat + top * SPIN.GROUND.RISK_MULT.top
+    + (1 - CPU.RALLY_FLAT_CHANCE - top) * SPIN.GROUND.RISK_MULT.slice;
+  ok(Math.abs(mix - 1) < 0.05, `averaged over the CPU's rally spin mix, its error rate stays as before: x${mix.toFixed(3)}`);
+}
+
+// --- 球種の角度（SPIN.GROUND.ANGLE）：トップスピンで横へ大きく狙うと、浅く鋭いショートクロスになる。
+//     フラット・スライスは同じ狙いでも深いまま（そのぶんライン際で荒れる＝RISK_MULT）。
+{
+  const { SPIN, TIMING_AIM, CPU } = R.config;
+  const { ANGLE } = SPIN.GROUND;
+  /** 目一杯流して（ライン際を）狙ったフル溜めの狙い。preview＝ばらつきを中央値に固定 */
+  const edgeShot = (spin, waited = TIMING_AIM.NEUTRAL_WAIT_T - TIMING_AIM.FLOW_BAND_T) => {
+    const g = new R.Game({ input: fakeInput, hooks: noHooks });
+    g.you.x = 0;
+    g.you.chargeSpin = spin;
+    g.you.swingCharge = 1; heldAsCharged(g);
+    return g.playerShot('forehand', waited, true);
+  };
+  const flat = edgeShot('flat');
+  const top = edgeShot('top');
+  const slice = edgeShot('slice');
+  ok(Math.abs(top.target.x - flat.target.x) < 1e-9,
+    `the angle keeps the same sideways aim: top x=${top.target.x.toFixed(2)} flat x=${flat.target.x.toFixed(2)}`);
+  ok(Math.abs(top.target.z) <= ANGLE.Z + 1e-9 && Math.abs(flat.target.z) > ANGLE.Z + 3
+    && Math.abs(slice.target.z) > ANGLE.Z + 3,
+    `a topspin at the edge lands short (short angle), flat and slice stay deep: top z=${top.target.z.toFixed(2)} flat z=${flat.target.z.toFixed(2)} slice z=${slice.target.z.toFixed(2)}`);
+  ok(top.flight < flat.flight * SPIN.GROUND.T_MULT.top && top.angle === 1,
+    `and it is struck sooner so it keeps its pace: top ${top.flight.toFixed(2)}s vs flat ${flat.flight.toFixed(2)}s`);
+  // 素直に打つ（狙いが中央寄り）ならトップスピンでも浅くならない
+  const straight = edgeShot('top', TIMING_AIM.NEUTRAL_WAIT_T);
+  ok(Math.abs(straight.target.x) <= ANGLE.FROM_X && straight.angle === 0
+    && Math.abs(straight.target.z) > ANGLE.Z + 3,
+    `a topspin aimed near the middle stays deep: x=${straight.target.x.toFixed(2)} z=${straight.target.z.toFixed(2)}`);
+
+  // 実際に打つと、ショートクロスはコートに入り（アウトはほぼ無い）、フラットで同じ角度を
+  // 狙うよりずっと外れにくい
+  const edgeOut = (spin, N = 200) => {
+    let out = 0;
+    for (let i = 0; i < N; i++) {
+      const g = new R.Game({ input: fakeInput, hooks: noHooks });
+      g.start();
+      g.phase = 'rally';
+      g.serveInFlight = false;
+      g.wind = 0; g.windZ = 0;
+      g.you.x = 0.6; g.you.z = -HALF_L + 0.3;
+      Object.assign(g.ball, {
+        x: 0, y: 0.9, z: -HALF_L + 0.3, vx: 0, vy: 1, vz: -3,
+        bounces: 1, live: true, last: 'cpu', spin: 'flat', wind: 0, windZ: 0, curve: 0,
+      });
+      g.you.swingCharge = 1; heldAsCharged(g); g.you.chargeSpin = spin; g.you.chargeStroke = 'forehand';
+      g.swingWaited = () => TIMING_AIM.NEUTRAL_WAIT_T - TIMING_AIM.FLOW_BAND_T;
+      g.hit('you');
+      const land = R.physics.predictLanding(g.ball);
+      if (land.net || Math.abs(land.x) > HALF_W || Math.abs(land.z) > HALF_L) out++;
+    }
+    return out / N;
+  };
+  const outs = { flat: edgeOut('flat'), top: edgeOut('top') };
+  ok(outs.top < 0.03 && outs.flat > outs.top + 0.1,
+    `going for the angle, topspin stays in while flat often misses: ${JSON.stringify(outs)}`);
+
+  // CPU も同じ（シングルスで横へ振るトップスピンの一部＝ANGLE_CHANCE）
+  {
+    const saved = { ...CPU };
+    Object.assign(CPU, {
+      LOB_BASE: 0, LOB_VS_STRETCH: 0, OUT_LONG: 0, OUT_WIDE: 0, STRETCH_OUT_LONG: 0, STRETCH_OUT_WIDE: 0,
+      RALLY_FLAT_CHANCE: 0, CHANCE_FLAT_CHANCE: 0, SPIN_TOP_SHARE: 1, ANGLE_CHANCE: 1,
+      AIM_X_MIN: ANGLE.FULL_X, AIM_X_MAX: ANGLE.FULL_X,
+    });
+    try {
+      const g = new R.Game({ input: fakeInput, hooks: noHooks });
+      g.start();
+      g.phase = 'rally';
+      g.serveInFlight = false;
+      g.you.x = 0; g.you.z = -HALF_L;
+      g.cpu.x = 0; g.cpu.z = HALF_L - 0.5;
+      Object.assign(g.ball, {
+        x: 0.6, y: 0.9, z: HALF_L - 0.5, vx: 0, vy: 1, vz: 3,
+        bounces: 1, live: true, last: 'you', spin: 'flat', wind: 0, windZ: 0, curve: 0, shotSpeed: 20,
+      });
+      g.hit('cpu');
+      const land = R.physics.predictLanding(g.ball);
+      ok(g.ball.spin === 'top' && Math.abs(land.z) < ANGLE.Z + 0.5 && Math.abs(land.x) > 3,
+        `the CPU's wide topspin becomes a short angle too: x=${land.x.toFixed(2)} z=${land.z.toFixed(2)}`);
+    } finally {
+      Object.assign(CPU, saved);
+    }
+  }
+}
+
+// --- 守りのスライス（SPIN.GROUND.SLICE）：遅いが低く滑るので叩かれにくく、走らされても崩れにくい ---
+{
+  const { CPU, SPIN, DROP } = R.config;
+  const { SLICE } = SPIN.GROUND;
+
+  // 相手が遅い球をチャンスボールとして叩きにくる度合いは、スライスなら小さい
+  {
+    const g = new R.Game({ input: fakeInput, hooks: noHooks });
+    g.cpu.settleT = CPU.CHANCE_SETTLE_T;
+    g.ball.shotSpeed = CPU.CHANCE_SPEED_SLOW;
+    g.ball.spin = 'flat';
+    const flat = g.chanceAttack(g.cpu);
+    g.ball.spin = 'slice';
+    const slice = g.chanceAttack(g.cpu);
+    ok(flat > 0 && Math.abs(slice - flat * SLICE.CHANCE_MULT) < 1e-9,
+      `a slow slice is much less of a chance ball than a slow flat: ${slice.toFixed(2)} vs ${flat.toFixed(2)}`);
+  }
+
+  // 人間：溜めが浅くても（ドロップにならない範囲で）スライスは深く、しかも遅いまま
+  {
+    const shotOf = (spin) => {
+      const g = new R.Game({ input: fakeInput, hooks: noHooks });
+      g.you.x = 0; g.ball.z = -HALF_L + 0.3;
+      g.you.chargeSpin = spin;
+      g.you.swingCharge = DROP.MAX_HOLD / R.config.CHARGE.MAX_TIME + 0.05; heldAsCharged(g);
+      return g.playerShot('forehand', R.config.TIMING_AIM.NEUTRAL_WAIT_T, true);
+    };
+    const flat = shotOf('flat');
+    const slice = shotOf('slice');
+    const dist = (sh) => HALF_L - 0.3 + Math.abs(sh.target.z);
+    ok(Math.abs(slice.target.z) >= SLICE.MIN_Z && Math.abs(flat.target.z) < SLICE.MIN_Z,
+      `a lightly charged slice still lands deep: slice z=${slice.target.z.toFixed(2)} flat z=${flat.target.z.toFixed(2)}`);
+    ok(dist(slice) / slice.flight <= dist(flat) / flat.flight + 1e-9,
+      `and it is no faster than a flat of the same charge: ${(dist(slice) / slice.flight).toFixed(1)} vs ${(dist(flat) / flat.flight).toFixed(1)} m/s`);
+  }
+
+  // CPU：走らされた1打ほどスライスを選び、スライスなら苦しさが和らぐ（深く返り、ロブに逃げにくい）
+  {
+    let slices = 0;
+    for (let i = 0; i < 2000; i++) if (R.ai.aiSpin(false, 0, true, 1) === 'slice') slices++;
+    ok(slices / 2000 > SLICE.STRETCH_PICK,
+      `fully stretched, the CPU mostly defends with a slice: ${(slices / 20).toFixed(0)}%`);
+
+    const stretchedReturn = (spin, N = 300) => {
+      const saved = { ...CPU };
+      Object.assign(CPU, {
+        OUT_LONG: 0, OUT_WIDE: 0, STRETCH_OUT_LONG: 0, STRETCH_OUT_WIDE: 0, ANGLE_CHANCE: 0,
+        RALLY_FLAT_CHANCE: spin === 'flat' ? 1 : 0, CHANCE_FLAT_CHANCE: spin === 'flat' ? 1 : 0, SPIN_TOP_SHARE: 0,
+      });
+      const pick = SLICE.STRETCH_PICK;
+      SLICE.STRETCH_PICK = spin === 'slice' ? 1 : 0;
+      let depth = 0;
+      let lobs = 0;
+      try {
+        for (let i = 0; i < N; i++) {
+          const g = new R.Game({ input: fakeInput, hooks: noHooks });
+          g.start();
+          g.phase = 'rally';
+          g.serveInFlight = false;
+          g.wind = 0; g.windZ = 0;
+          g.you.x = 0; g.you.z = -HALF_L;
+          g.cpu.x = 0; g.cpu.z = HALF_L - 0.5;
+          g.cpu.chaseDist = CPU.STRETCH_DIST_MAX; // 目一杯走らされた
+          Object.assign(g.ball, {
+            x: 0.6, y: 0.9, z: HALF_L - 0.5, vx: 0, vy: 1, vz: 3,
+            bounces: 1, live: true, last: 'you', spin: 'flat', wind: 0, windZ: 0, curve: 0, shotSpeed: 30,
+          });
+          g.hit('cpu');
+          if (/ロブ/.test(g.lastShotBy.cpu)) lobs++;
+          else depth += Math.abs(R.physics.predictLanding(g.ball).z);
+        }
+      } finally {
+        Object.assign(CPU, saved);
+        SLICE.STRETCH_PICK = pick;
+      }
+      return { depth: depth / Math.max(1, N - lobs), lobs: lobs / N };
+    };
+    const flat = stretchedReturn('flat');
+    const slice = stretchedReturn('slice');
+    ok(slice.depth > flat.depth + 0.5 && slice.lobs < flat.lobs,
+      `a stretched slice comes back deeper and lobs less than a stretched flat: slice ${JSON.stringify(slice)} flat ${JSON.stringify(flat)}`);
+  }
+
+  // 低い打点（SHOT.SOLVE_MIN_Y より下）から：トップスピン・スライスは持ち上げられる（LOW_LIFT）が、
+  // フラットで叩くとネットに掛かりやすい
+  {
+    const netRate = (spin, N = 40) => {
+      let net = 0;
+      for (let i = 0; i < N; i++) {
+        const g = new R.Game({ input: fakeInput, hooks: noHooks });
+        g.start();
+        g.phase = 'rally';
+        g.serveInFlight = false;
+        g.wind = 0; g.windZ = 0;
+        g.you.x = 0.6; g.you.z = -HALF_L + 0.3;
+        Object.assign(g.ball, {
+          x: 0, y: 0.2, z: -HALF_L + 0.3, vx: 0, vy: 1, vz: -3,
+          bounces: 1, live: true, last: 'cpu', spin: 'flat', wind: 0, windZ: 0, curve: 0,
+        });
+        g.you.swingCharge = 1; heldAsCharged(g); g.you.chargeSpin = spin; g.you.chargeStroke = 'forehand';
+        g.hit('you');
+        if (R.physics.predictLanding(g.ball).net) net++;
+      }
+      return net / N;
+    };
+    const nets = { flat: netRate('flat'), top: netRate('top'), slice: netRate('slice') };
+    ok(nets.top === 0 && nets.slice === 0 && nets.flat > 0.2,
+      `from a 0.2m contact, topspin and slice lift it over while flat often nets: ${JSON.stringify(nets)}`);
+  }
+}
+
+// --- ラリー中の溜め：フォア/バックは相手が打った瞬間と離した瞬間に決め直す ---
+// 以前は chargeStart() の瞬間に固定したまま変えなかったため、相手が打つ前から溜めていたり、
+// 溜めながら走って球の反対側へ回り込んだりすると、逆の向きで振っていた（ユーザー報告。
+// レシーブは serve() が打たれた瞬間に決め直すので起きなかった）。
+{
+  const g = new R.Game({ input: fakeInput, hooks: noHooks });
+  g.start();
+  g.phase = 'rally';
+  // 人間のフォア側は world -x。x=+5 に立てば、相手がコートのどこへ打ってもフォア側に来る
+  g.you.x = 5; g.you.z = -HALF_L - 0.6;
+  // 自分の打球がまだ相手コートへ飛んでいる最中（バック側＝world +x 寄り）に溜め始める
+  Object.assign(g.ball, { x: 6, y: 1, z: HALF_L, vx: 0, vy: 0, vz: 0, bounces: 1, last: 'you' });
+  g.cpu.x = 6; g.cpu.z = HALF_L + 0.6;
+  g.chargeStart('flat');
+  ok(g.you.chargeStroke === 'backhand', `precondition: the takeback starts as a backhand, got ${g.you.chargeStroke}`);
+  g.hit('cpu');
+  ok(g.you.chargeStroke === 'forehand',
+    `the opponent's shot re-decides forehand/backhand while charging, got ${g.you.chargeStroke}`);
+  // 溜めたまま球の反対側へ走り込んでから離す（相手の打球はランダムなので、ここでは
+  // 球をまっすぐ自分の深さへ向かわせ、その延長線の 1m 左＝フォアの逆側に立つ）
+  Object.assign(g.ball, { x: 0, z: 0, vx: 0, vz: -20, vy: 0 });
+  g.you.x = -1;
+  ok(g.currentStroke() === 'backhand', `the special-move preview follows the ball while charging, got ${g.currentStroke()}`);
+  g.chargeRelease();
+  ok(g.you.chargeStroke === 'backhand', `releasing re-decides it from where the ball is now, got ${g.you.chargeStroke}`);
+}
+
 // --- スピン選択：B=フラット／V=トップスピン／C=スライス、それぞれ独立した溜め・スイングキー ---
 // chargeStart(spin) の引数（押されたキーに対応するスピン）をその瞬間に固定する。当たる瞬間
 // まで押し続ける必要はない（chargeStroke（フォア/バック）と同じ方式）。
@@ -4461,24 +4913,24 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   g.chargeRelease();
   // 溜めずに離したスライスはドロップショット（別の球種）になるので、ここでは
   // しっかり溜めた「通常のスライス」として検証する
-  g.you.swingCharge = R.config.DROP.MAX_CHARGE + 0.1;
+  g.you.swingCharge = R.config.DROP.MAX_HOLD / R.config.CHARGE.MAX_TIME + 0.1; heldAsCharged(g);
   g.hit('you');
   ok(g.ball.spin === 'slice', `C (slice) at chargeStart() is applied to a groundstroke, got ${g.ball.spin}`);
 
   // スマッシュ：スピン選択の対象外（フラット固定）
   g.you.chargeStroke = null;
   g.you.chargeSpin = 'flat';
-  g.you.swingCharge = PLAYER.SMASH_MIN_CHARGE;
+  g.you.swingCharge = PLAYER.SMASH_MIN_CHARGE; heldAsCharged(g);
   g.ball.x = 0; g.ball.y = PLAYER.SMASH_MIN_Y + 0.1; g.ball.z = -HALF_L - 0.6; g.ball.bounces = 1; g.ball.vx = 0; g.ball.vz = 0;
   g.chargeStart('top'); // V を押していてもスマッシュには反映されない
   g.chargeRelease();
-  g.you.swingCharge = PLAYER.SMASH_MIN_CHARGE; // chargeRelease() が溜め時間から上書きするので、テスト用に固定し直す
+  g.you.swingCharge = PLAYER.SMASH_MIN_CHARGE; heldAsCharged(g); // chargeRelease() が溜め時間から上書きするので、テスト用に固定し直す
   g.hit('you');
   ok(g.you.stroke === 'smash', 'precondition: this hit is classified as a smash');
   ok(g.ball.spin === 'flat', `smash ignores spin input and stays flat, got ${g.ball.spin}`);
 
   // ボレー：スピン選択の対象外（フラット固定）
-  g.you.swingCharge = 0;
+  g.you.swingCharge = 0; heldAsCharged(g);
   g.you.x = 0; g.you.z = -1; // サービスラインより前＝ボレー圏内
   g.ball.x = 0.5; g.ball.y = 1; g.ball.z = -1.5; g.ball.bounces = 0; g.ball.vx = 0; g.ball.vz = 0;
   g.chargeStart('slice'); // C を押していてもボレーには反映されない
@@ -5159,7 +5611,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       g.stepBall(STEP);
       elapsed += STEP;
     }
-    g.you.swingCharge = SMASH_MIN_CHARGE; // 止まって溜めておいた分（ぎりぎり最低限）
+    g.you.swingCharge = SMASH_MIN_CHARGE; heldAsCharged(g); // 止まって溜めておいた分（ぎりぎり最低限）
     g.you.swing = PLAYER.SWING_WINDOW;
     g.checkSwings();
     ok(g.you.stroke === 'smash',
@@ -5238,7 +5690,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g.phase = 'rally';
     g.you.x = 0; g.you.z = -5;
     g.ball.x = 0.3; g.ball.y = PLAYER.SMASH_MIN_Y + 0.2; g.ball.z = -5;
-    g.you.swingCharge = PLAYER.SMASH_MIN_CHARGE + 0.1;
+    g.you.swingCharge = PLAYER.SMASH_MIN_CHARGE + 0.1; heldAsCharged(g);
     g.hit('you');
     ok(g.you.stroke === 'smash', 'precondition: this hit is a smash');
     ok(g.you.anim === PLAYER.SMASH_ANIM, `a smash uses SMASH_ANIM, got ${g.you.anim}`);
@@ -5266,7 +5718,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
         spin: 'flat', wind: 0, curve: 0,
       });
       g.chargeStart('flat');
-      g.you.chargeTime = R.config.CHARGE.MAX_TIME * (PLAYER.SMASH_MIN_CHARGE + 0.2);
+      g.you.chargeTime = R.config.CHARGE.MAX_TIME * (PLAYER.SMASH_MIN_CHARGE + 0.2); g.you.holdTime = g.you.chargeTime;
       return g;
     };
 
@@ -5276,16 +5728,17 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       `precondition: this swing would be a smash, got ${g.leapKind(null, 0.7)}`);
     g.specialArmed = g.specialAim();
     g.tickLeap();
-    ok(g.you.leap && g.you.leap.kind === 'smash' && g.you.leap.t === PLAYER.SMASH_LEAP_T,
+    const leapNow = g.you.leap && g.leapTiming('smash', g.you.leap.lift);
+    ok(g.you.leap && g.you.leap.kind === 'smash' && Math.abs(g.you.leap.t - leapNow.span) < 1e-9,
       `the leap starts while still charging, got ${JSON.stringify(g.you.leap)}`);
     ok(g.you.charging && g.you.anim === 0 && g.you.stroke !== 'smash',
       `and the swing motion has not started: ${g.you.stroke}/${g.you.anim}`);
-    ok(PLAYER.SMASH_LEAP_T * PLAYER.SMASH_LEAP_RISE > 0.1,
-      `the take-off is long enough to read, got ${(PLAYER.SMASH_LEAP_T * PLAYER.SMASH_LEAP_RISE).toFixed(3)}s`);
+    ok(g.you.leap.span * g.you.leap.rise > 0.1,
+      `the take-off is long enough to read, got ${(g.you.leap.span * g.you.leap.rise).toFixed(3)}s`);
 
     // 溜めが足りなければ（スマッシュにならないので）跳ばない
     const weak = mk();
-    weak.you.chargeTime = R.config.CHARGE.MAX_TIME * (PLAYER.SMASH_MIN_CHARGE - 0.2);
+    weak.you.chargeTime = R.config.CHARGE.MAX_TIME * (PLAYER.SMASH_MIN_CHARGE - 0.2); weak.you.holdTime = weak.you.chargeTime;
     weak.specialArmed = weak.specialAim();
     weak.tickLeap();
     ok(!weak.you.leap, `a swing that will not be a smash does not leap, got ${JSON.stringify(weak.you.leap)}`);
@@ -5298,13 +5751,14 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     ok(!low.you.leap, `a normal groundstroke does not leap, got ${JSON.stringify(low.you.leap)}`);
 
     // 当たったときには、離す前に始めた跳躍がまだ続いている
-    const rise = PLAYER.SMASH_LEAP_T * PLAYER.SMASH_LEAP_RISE;
+    const leapSpan = g.you.leap.span;
+    const rise = leapSpan * g.you.leap.rise;
     for (let i = 0; i < Math.round(rise * 60); i++) g.update(1 / 60);
     g.chargeRelease();
     g.update(1 / 60);
     ok(g.you.leap && g.you.leap.kind === 'smash',
       `the leap is still running at contact, got ${JSON.stringify(g.you.leap)}`);
-    ok(g.you.leap.t < PLAYER.SMASH_LEAP_T - rise + 1 / 60,
+    ok(g.you.leap.t < leapSpan - rise + 1 / 60,
       `and it is past the take-off by then, got ${g.you.leap.t.toFixed(3)}`);
 
     // ポイントをまたいで持ち越さない
@@ -5340,6 +5794,21 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     dunk.tickLeap();
     ok(dunk.you.leap && dunk.you.leap.lift === SWING.SMASH_JUMP_H * R.config.SPECIAL.DUNK.JUMP_MULT,
       `the dunk smash always leaps high, got lift=${dunk.you.leap && dunk.you.leap.lift}`);
+    // 滞空は高さに見合う長さ（実際の重力で頂点まで √(2h/g)。上りと下りが同じ）
+    const dunkUp = Math.sqrt(2 * dunk.you.leap.lift / R.config.PHYSICS.REAL_G);
+    const dunkApex = dunk.you.leap.span * dunk.you.leap.rise;
+    ok(Math.abs(dunkApex - dunkUp) < 1e-9 && dunk.you.leap.span - dunkApex >= dunkUp - 1e-9,
+      `the dunk rises and falls as real gravity says (${dunkUp.toFixed(3)}s each way), got apex ${dunkApex}, span ${dunk.you.leap.span}`);
+
+    // 普通のスマッシュも、跳ぶ高さに見合った長さ（頂点まで √(2h/g)。ただし振りかぶりの最低限
+    // SMASH_WINDUP_T は取る）。いちばん高い 0.55m なら頂点まで 0.33秒、着地まで同じだけ
+    [0.05, 0.3, SWING.SMASH_JUMP_H].forEach((h) => {
+      const tm = g.leapTiming('smash', h);
+      const up = Math.sqrt(2 * h / R.config.PHYSICS.REAL_G);
+      const apex = tm.span * tm.rise;
+      ok(Math.abs(apex - Math.max(up, PLAYER.SMASH_WINDUP_T)) < 1e-9 && tm.span - apex >= up - 1e-9,
+        `a ${h}m smash peaks after ${Math.max(up, PLAYER.SMASH_WINDUP_T).toFixed(3)}s and lands no sooner than real gravity, got ${apex.toFixed(3)}/${tm.span.toFixed(3)}`);
+    });
 
     // 跳んだ後も当たるまでは打点の見込みへ寄せ直す：離すのが遅れて球が落ちてくれば低くなる
     const late = at(SWING.SMASH_STAND_Y + 0.2);
@@ -5476,15 +5945,15 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     return g.lastShotBy.you;
   };
 
-  ok(label((g) => { g.you.chargeSpin = 'flat'; g.you.swingCharge = 1; }) === 'フラットショット',
+  ok(label((g) => { g.you.chargeSpin = 'flat'; g.you.swingCharge = 1; heldAsCharged(g); }) === 'フラットショット',
     'a plain drive is reported as a flat shot');
   ok(label((g) => { g.chargeStart('top'); g.chargeRelease(); }) === 'スピンショット',
     'topspin is reported as a spin shot');
-  ok(label((g) => { g.chargeStart('slice'); g.you.chargeTime = CHARGE.MAX_TIME; g.chargeRelease(); }) === 'スライスショット',
+  ok(label((g) => { g.chargeStart('slice'); g.you.chargeTime = CHARGE.MAX_TIME; g.you.holdTime = g.you.chargeTime; g.chargeRelease(); }) === 'スライスショット',
     'a charged slice is reported as a slice shot');
   ok(label((g) => { g.chargeStart('slice'); g.chargeRelease(); }) === 'ドロップショット',
     'an uncharged slice (= drop shot) is reported as a drop shot');
-  ok(label((g) => { g.you.swingCharge = 1; }, { moveX: 0, moveZ: 0, lob: true }) === 'ロブ',
+  ok(label((g) => { g.you.swingCharge = 1; heldAsCharged(g); }, { moveX: 0, moveZ: 0, lob: true }) === 'ロブ',
     'a lob is reported as a lob, not as the spin it was hit with');
   ok(label((g) => {
     g.you.z = -1.5; g.ball.z = -1.6; g.ball.bounces = 0; // サービスラインより前＋ノーバウンド＝ボレー
@@ -5492,7 +5961,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   }) === 'ボレー', 'a volley is reported as a volley');
   ok(label((g) => {
     g.ball.y = PLAYER.SMASH_MIN_Y + 0.3;
-    g.you.swingCharge = PLAYER.SMASH_MIN_CHARGE + 0.1;
+    g.you.swingCharge = PLAYER.SMASH_MIN_CHARGE + 0.1; heldAsCharged(g);
   }) === 'スマッシュ', 'a smash is reported as a smash');
 
   // サーブ（エースはこれで決まる）。球種（スピン）とコースまで出す：「サービス」だけでは
@@ -5551,7 +6020,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g.serveInFlight = false;
     g.you.x = 0; g.you.z = -5;
     Object.assign(g.ball, { x: 0.3, y: PLAYER.SMASH_MIN_Y + 0.3, z: -5, bounces: 1, last: 'cpu', live: true, wind: 0 });
-    g.you.swingCharge = 1;
+    g.you.swingCharge = 1; heldAsCharged(g);
     g.hit('you'); // スマッシュで決める
     calls.length = 0;
     g.endPoint('you', 'ツーバウンド');
@@ -5622,7 +6091,11 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       spin: 'flat', wind: 0, windZ: 0, curve: 0, shotSpeed: 50,
     });
     const saved = { ...CPU };
-    Object.assign(CPU, { LOB_BASE: 0, LOB_VS_STRETCH: 0, OUT_LONG: 0, OUT_WIDE: 0, STRETCH_OUT_LONG: 0, STRETCH_OUT_WIDE: 0 });
+    // 球種で飛翔時間が変わる（SPIN.GROUND）ので、走らされた度合いだけを比べるようフラットに固定する
+    Object.assign(CPU, {
+      LOB_BASE: 0, LOB_VS_STRETCH: 0, OUT_LONG: 0, OUT_WIDE: 0, STRETCH_OUT_LONG: 0, STRETCH_OUT_WIDE: 0,
+      SPIN_FLAT_CHANCE: 1, RALLY_FLAT_CHANCE: 1, CHANCE_FLAT_CHANCE: 1,
+    });
     g.hit('cpu');
     Object.assign(CPU, saved);
     return R.physics.predictLanding(g.ball).t;
@@ -5682,7 +6155,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       x: 0.6, y: 0.9, z: -HALF_L + 0.3, vx: 0, vy: 1, vz: -5,
       bounces: 1, live: true, last: 'cpu', spin: 'flat', wind: 0, windZ: 0, curve: 0,
     });
-    g.you.swingCharge = 0; g.you.chargeSpin = 'flat'; g.you.chargeStroke = null;
+    g.you.swingCharge = 0; heldAsCharged(g); g.you.chargeSpin = 'flat'; g.you.chargeStroke = null;
     g.hit('you');
     let settle = 0;
     for (let i = 0; i < 2000 && g.ball.last === 'you' && g.phase === 'rally'; i++) {
@@ -5701,6 +6174,147 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     ok(kmh > 110 && drives.length >= 18, `${name}: and hits it hard, ${kmh.toFixed(0)} km/h, ${rs.length - drives.length}/20 lobs`);
   });
   applyCpuLevel('normal');
+}
+
+// --- ボールボーイ：ネットの球は同じ側の子が拾いに行き、戻りきるまで次の支度を待たせる ---
+{
+  const B = R.config.OFFICIALS.BALLKID;
+  const g = new R.Game({ input: fakeInput, hooks: noHooks });
+  g.planBallKid(1.5, -0.25);
+  const plan = g.netBallRest;
+  ok(Math.sign(B.NET[plan.kid].z) === -1, `the kid on the ball's side of the net goes, got ${plan.kid}`);
+  const stand = plan.segments.find((s) => s.kind === 'pick').stand;
+  ok(Math.abs(stand.z) >= B.PICKUP.NET_GAP && Math.sign(stand.z) === -1, 'and stands clear of the net on its own side');
+  ok(g.ballKidLeft === plan.end && plan.end > plan.picks[0], 'the court is busy until the kid is back');
+  let calledAt = null;
+  const dt = 1 / 60;
+  let t = 0;
+  g.whenCourtClear(() => { calledAt = t; });
+  while (t < 10 && calledAt === null) { t += dt; g.ballKidLeft = Math.max(0, g.ballKidLeft - dt); g.tickTimers(dt); }
+  ok(calledAt !== null && calledAt >= plan.end - 1e-9 && calledAt < plan.end + 2 * dt,
+    `the next point waits for the kid, ${calledAt} vs ${plan.end}`);
+  g.endsSwapped = true;
+  g.planBallKid(1.5, -0.25);
+  ok(Math.sign(B.NET[g.netBallRest.kid].z) === 1, 'after changing ends the other kid (same side in the venue) goes');
+}
+
+// --- 片付け前の球：決まった後も弾んで転がり、壁で止まり、コーナーのボールボーイが拾って消える ---
+{
+  const B = R.config.OFFICIALS.BALLKID;
+  B.PICKUP.ENABLED = true;
+  const W = { x: 25, z: 19 }; // STANDS.WALLS の内側の面
+  const g = new R.Game({ input: fakeInput, hooks: noHooks });
+  g.start(false, 'you');
+  const ball = g.ball;
+  Object.assign(ball, { x: 2, y: 0.3, z: -13, vx: 1, vy: 3, vz: -22, live: false, spin: 'flat' });
+  g.phase = 'over';
+  g.releaseBall();
+  ok(ball.parked && g.looseBalls.length === 1, 'the decided ball is handed over to a loose ball');
+  const lb = g.looseBalls[0];
+  let rested = false;
+  let maxZ = 0;
+  for (let i = 0; i < 60 * 20 && g.looseBalls.length; i++) {
+    g.tickLooseBalls(1 / 60);
+    maxZ = Math.max(maxZ, Math.abs(lb.z));
+    if (lb.rest) rested = true;
+  }
+  ok(rested && maxZ <= W.z, `it rolls, stays inside the stands and comes to rest (max |z| ${maxZ.toFixed(2)})`);
+  ok(lb.plan && Math.sign(B.CORNER[lb.plan.kid].z) === Math.sign(lb.z), `a corner kid on its end of the court picks it up, ${JSON.stringify(lb.plan && lb.plan.ball)}`);
+  ok(g.looseBalls.length === 0, 'and once the kid is back the ball is gone');
+
+  // インで弾んだ深い球が奥の壁へ勢いよく飛んでも、壁で決まって跳ね返り、消えずに残る
+  // （以前は BOUNDS まで壁をすり抜けて飛んでから決まり、片付け前の球にならずに消えていた）
+  const g4 = new R.Game({ input: fakeInput, hooks: noHooks });
+  g4.start(false, 'you');
+  g4.phase = 'rally';
+  Object.assign(g4.ball, { x: 1, y: 0.8, z: -12, vx: 0, vy: 1.5, vz: -25, live: true, bounces: 1, last: 'you', spin: 'flat' });
+  g4.ball.px = g4.ball.x; g4.ball.py = g4.ball.y; g4.ball.pz = g4.ball.z;
+  for (let i = 0; i < 240 && g4.phase === 'rally'; i++) g4.stepBall(1 / 240);
+  ok(g4.phase === 'over' && Math.abs(g4.ball.z) <= W.z, `a deep winner is decided at the wall, z=${g4.ball.z.toFixed(2)}`);
+  ok(g4.looseBalls.length === 1, 'and the ball stays on court as a loose ball instead of vanishing');
+  for (let i = 0; i < 60 * 3; i++) g4.tickLooseBalls(1 / 60);
+  ok(g4.looseBalls.length === 1 && Math.abs(g4.looseBalls[0].z) <= W.z, 'it bounces off the wall and stays inside');
+
+  // スマッシュのように高く弾んで壁の上を越えた球は、消えずに客席の段で弾んで止まり、
+  // しばらく見えてから消える（観客が持って帰る）。ボールボーイは拾いに行かない
+  const g2 = new R.Game({ input: fakeInput, hooks: noHooks });
+  g2.start(false, 'you');
+  g2.phase = 'over';
+  Object.assign(g2.ball, { x: 0, y: 1, z: -15, vx: 0, vy: 9, vz: -12, live: false });
+  g2.releaseBall();
+  const cb = g2.looseBalls[0];
+  for (let i = 0; i < 60 * 3; i++) g2.tickLooseBalls(1 / 60);
+  ok(g2.looseBalls.length === 1 && cb.crowd && Math.abs(cb.z) > W.z && cb.y >= R.config.STANDS.HEIGHT,
+    `a ball over the wall lands in the stands and stays visible, at z=${cb.z.toFixed(2)} y=${cb.y.toFixed(2)}`);
+  ok(cb.crowd.keep !== null && !cb.plan, 'it comes to rest among the crowd and no ball kid goes for it');
+  for (let i = 0; i < 60 * 10; i++) g2.tickLooseBalls(1 / 60);
+  ok(g2.looseBalls.length === 0, 'after a while a spectator has taken it home');
+
+  // 片付けを入れたままのフルマッチ：止まらずに進み、球が溜まり続けない
+  const events = [];
+  const g3 = new R.Game({ input: fakeInput, hooks: { ...noHooks, call: (big, sub) => events.push(`${big}|${sub}`) } });
+  g3.start();
+  let maxLoose = 0;
+  let maxTimers = 0;
+  for (let i = 0; i < 60 * 600; i++) {
+    if (g3.phase === 'serve' && g3.server === 'you') tap(g3);
+    if (g3.phase === 'rally' && i % 6 === 0) tap(g3);
+    g3.update(1 / 60);
+    maxLoose = Math.max(maxLoose, g3.looseBalls.length);
+    maxTimers = Math.max(maxTimers, g3.timers.length);
+  }
+  ok(events.length > 20, `with the ball kids tidying up the match still moves on: ${events.length} calls`);
+  ok(maxLoose <= 5, `loose balls do not pile up: at most ${maxLoose}`); // フォールト続きで一時的に2〜3個は残る
+  ok(maxTimers <= 2, `timers do not leak with the ball kids: at most ${maxTimers}`);
+  ok(g3.looseBalls.every((b) => Number.isFinite(b.x) && Number.isFinite(b.z)), 'loose balls stay finite');
+  B.PICKUP.ENABLED = false;
+}
+
+// --- コーナーのボールボーイは、受け持ちの球が何個あっても1回の道のりで全部拾って戻る ---
+{
+  const B = R.config.OFFICIALS.BALLKID;
+  B.PICKUP.ENABLED = true;
+  const g = new R.Game({ input: fakeInput, hooks: noHooks });
+  g.start(false, 'you');
+  g.phase = 'over';
+  [[2, -18.5], [5, -18.3], [8, -18.6]].forEach(([x, z]) => {
+    Object.assign(g.ball, { x, y: R.config.PHYSICS.BALL_R, z, vx: 0, vy: 0, vz: 0, live: false, parked: false });
+    g.releaseBall();
+  });
+  for (let i = 0; i < 30; i++) g.tickLooseBalls(1 / 60);
+  const trips = new Set(g.looseBalls.map((b) => b.plan));
+  ok(g.looseBalls.length === 3 && trips.size === 1 && !trips.has(null), `one kid goes for all three in one trip, ${trips.size} trips`);
+  const trip = [...trips][0];
+  ok(trip.segments.filter((s) => s.kind === 'pick').length === 3 && trip.segments.filter((s) => s.kind === 'run').length === 4,
+    'running ball to ball and back home only once');
+  const picks = g.looseBalls.map((b) => b.pickAt).sort((a, b) => a - b);
+  ok(picks[0] < picks[1] && picks[1] < picks[2] && picks[2] < trip.end, 'picking them up one after another');
+  let n = 0;
+  while (g.looseBalls.length && n++ < 60 * 30) g.tickLooseBalls(1 / 60);
+  ok(g.looseBalls.length === 0, 'all three are gone once the kid is back');
+  // ネット際の子はコーナーの子より速く走る
+  ok(B.PICKUP.NET_SPEED > B.PICKUP.SPEED, 'the net kid sprints');
+  B.PICKUP.ENABLED = false;
+}
+
+// --- 足音：走ると STRIDE ごとに1歩、止まると鳴らない、瞬間移動は足音にしない ---
+{
+  const F = R.config.FOOTSTEP;
+  const sounds = [];
+  const g = new R.Game({ input: fakeInput, hooks: { ...noHooks, sound: (name, ...a) => sounds.push([name, ...a]) } });
+  const dt = 1 / 60;
+  g.you.x = 0;
+  g.tickFootsteps(dt); // 最初の1回は位置を覚えるだけ
+  const run = (v, frames) => { for (let i = 0; i < frames; i++) { g.you.x += v * dt; g.tickFootsteps(dt); } };
+  run(6, 60); // 6m/s で1秒＝6m
+  const steps = sounds.filter((s) => s[0] === 'step' && s[1] === 'you').length;
+  ok(steps === Math.floor(6 / F.STRIDE), `running 6m makes one step per stride, got ${steps}`);
+  sounds.length = 0;
+  run(0, 30); // 止まる
+  ok(sounds.length === 0, `standing still makes no footstep, got ${JSON.stringify(sounds)}`);
+  g.you.x += 5; g.tickFootsteps(dt); // 1フレームで5m＝瞬間移動
+  run(0, 10);
+  ok(sounds.length === 0, `a teleport makes no footstep, got ${JSON.stringify(sounds)}`);
 }
 
 // --- CPU/AI の返球の強さ（stretch）は「その球を追って走った距離」で決まる ---
@@ -5807,7 +6421,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
         x: g.you.x + 0.6, y: 0.9, z: g.you.z + 0.3, vx: 0, vy: 1, vz: -5,
         bounces: 1, live: true, last: 'cpu', spin: 'flat', wind: 0, windZ: 0, curve: 0,
       });
-      g.you.swingCharge = charge; g.you.chargeSpin = 'flat'; g.you.chargeStroke = null;
+      g.you.swingCharge = charge; heldAsCharged(g); g.you.chargeSpin = 'flat'; g.you.chargeStroke = null;
       g.hit('you');
       for (let i = 0; i < 60 * 5 && g.ball.last === 'you' && g.phase === 'rally'; i++) g.update(1 / 60);
       if (g.ball.last !== 'cpu') return null;
@@ -5868,6 +6482,9 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   // ネットを越すために飛翔時間が伸び、平均 89km/h のままだった。
   {
     applyCpuLevel('extreme');
+    // 見たいのは技の乗らない素の強打なので、AI の持ち技は外しておく（Extreme は自分が技を
+    // 選んでいなくても持ち技を使う＝既定の選手の鷹の目・ドライブボレーが強打の場面を拾う）
+    R.config.SPECIAL_SIGNATURES.cpu.splice(0, Infinity);
     const input = { moveX: 0, moveZ: 0, lob: false };
     const g = new R.Game({ input, hooks: noHooks });
     g.start();
@@ -5922,6 +6539,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       `the CPU's smashes on loopy balls are hard too: ${smashKmh.toFixed(0)} km/h over ${smashes.length}`);
   }
   applyCpuLevel('normal');
+  R.config.applySpinPref('cpu', R.config.CHARACTER_DEFAULT);
 }
 
 // --- 強打のコース：相手のいる位置から離れたところへ（真ん中に戻った相手の正面に来ない） ---
@@ -6186,7 +6804,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     ok(Math.abs(g.you.stamina - expected) < 1e-9, `stamina recovers by RECOVER_PER_POINT between points, got ${g.you.stamina}`);
     ok(g.cpu.stamina === g.you.stamina, 'the same recovery rule applies to CPU/AI too');
 
-    g.you.stamina = 0.9; // 満タンに近い状態からはそれ以上増えずキャップされる
+    g.you.stamina = 1 - STAMINA.RECOVER_PER_POINT / 2; // 満タンに近い状態からはそれ以上増えずキャップされる
     g.newPoint();
     ok(g.you.stamina === 1, `recovery is capped at full, got ${g.you.stamina}`);
   }
@@ -6230,7 +6848,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   };
   const deep = sample(1);
   const shallow = sample(-1);
-  g.you.swingCharge = 0; // 無入力の範囲は溜め量で変わる（下記）
+  g.you.swingCharge = 0; heldAsCharged(g); // 無入力の範囲は溜め量で変わる（下記）
   const any = sample(0);
   ok(deep.max <= SERVE.DEPTH_DEEP_MAX, `↑ keeps the serve deep, got max ${deep.max}`);
   ok(shallow.min >= SERVE.DEPTH_SHORT_MIN, `↓ keeps the serve short, got min ${shallow.min}`);
@@ -6239,7 +6857,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
 
   // 無入力のときの「浅さの上限」は威力で変わる。全力で打つほど深い側へ寄る：浅い狙いへ
   // 速い球を通す軌道は幾何的に存在せず、引いてしまうと溜めが完璧でも山なりの遅い球になる。
-  g.you.swingCharge = 1;
+  g.you.swingCharge = 1; heldAsCharged(g);
   const full = sample(0);
   ok(full.max <= SERVE.DEPTH_FULL_MAX,
     `a full-power serve with no input only picks depths it can actually hit hard, got max ${full.max}`);
@@ -6271,7 +6889,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       g.wind = 0; // hit() が ball.wind に入れ直すので、ボール側だけ0にしても効かない
       Object.assign(g.ball, { x: 0, y: 0.8, z: fromZ, live: true, bounces: 1, last: 'cpu', wind: 0 });
       g.you.chargeSpin = spin;
-      g.you.swingCharge = charge;
+      g.you.swingCharge = charge; heldAsCharged(g);
       g.you.chargeStroke = 'forehand';
       g.hit('you');
       return g.ball;
@@ -6330,7 +6948,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     // ガイド表示（プレビュー）は毎フレーム呼ばれるので、抽選を引かない（乱数を消費しない）
     const g = new R.Game({ input: fakeInput, hooks: noHooks });
     g.you.chargeSpin = 'slice';
-    g.you.swingCharge = 0;
+    g.you.swingCharge = 0; heldAsCharged(g);
     const origRandom = Math.random;
     let draws = 0;
     Math.random = () => { draws++; return 0; };
@@ -6342,6 +6960,126 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       Math.random = origRandom;
     }
   }
+}
+
+// --- ディップ：相手がネットに詰めているとき、溜めずに離したトップスピンは足元へ沈む ---
+{
+  const { DIP, CPU, PHYSICS } = R.config;
+  const { integrate, predictLanding } = R.physics;
+  const shoot = (foe, { charge = 0, spin = 'top', moveX = 0, doubles = false } = {}) => {
+    const origRandom = Math.random;
+    Math.random = () => 0.5;
+    try {
+      const g = new R.Game({ input: { ...fakeInput, moveX }, hooks: noHooks });
+      g.start(doubles);
+      g.phase = 'rally';
+      g.serveInFlight = false;
+      g.wind = 0;
+      g.you.x = 0; g.you.z = -HALF_L;
+      Object.assign(g.cpu, foe);
+      if (doubles) Object.assign(g.cpuMate, { x: -1, z: HALF_L });
+      Object.assign(g.ball, { x: 0, y: 0.9, z: -HALF_L + 0.3, live: true, bounces: 1, last: 'cpu', wind: 0 });
+      g.you.chargeSpin = spin;
+      g.you.swingCharge = charge; heldAsCharged(g);
+      g.you.chargeStroke = 'forehand';
+      g.hit('you');
+      return { g, ball: g.ball };
+    } finally {
+      Math.random = origRandom;
+    }
+  };
+  // 球が奥行き z を通る高さ（その前に弾めば 0）
+  const heightAt = (ball, z) => {
+    const s = { ...ball, px: ball.x, py: ball.y, pz: ball.z };
+    for (let t = 0; t < 3; t += PHYSICS.STEP) {
+      integrate(s, PHYSICS.STEP);
+      if (s.y <= PHYSICS.BALL_R) return 0;
+      if (s.z >= z) return s.y;
+    }
+    return Infinity;
+  };
+
+  const foe = { x: 1.0, z: 2.5 };
+  const { g, ball } = shoot(foe);
+  ok(g.lastShotBy.you === 'ディップ', `an uncharged topspin vs a net player is a dip, got ${g.lastShotBy.you}`);
+  ok(ball.spin === 'top', `the dip is still a topspin ball, got ${ball.spin}`);
+  const land = predictLanding({ ...ball, px: ball.x, py: ball.y, pz: ball.z });
+  ok(land.z > 0 && land.z < foe.z, `the dip lands in front of the net player, got z=${land.z.toFixed(2)}`);
+  ok(Math.abs(land.x - foe.x) < 0.5, `with no aim it goes at the net player's feet, got x=${land.x.toFixed(2)}`);
+  const h = heightAt(ball, foe.z);
+  ok(h < CPU.VOLLEY_LOW_Y, `it passes the net player below a comfortable volley (${CPU.VOLLEY_LOW_Y}m), got ${h.toFixed(2)}m`);
+
+  // 同じ場面の溜めたトップスピンは、ふつうのトップスピン（ディップにならない）
+  ok(shoot(foe, { charge: 1 }).g.lastShotBy.you === 'スピンショット', 'a charged topspin is not a dip');
+  // 溜めなしでもフラットはディップにならない
+  ok(shoot(foe, { spin: 'flat' }).g.lastShotBy.you === 'フラットショット', 'an uncharged flat shot is not a dip');
+  // 相手がベースラインにいれば、溜めなしトップスピンは従来どおり浅いつなぎ球
+  const deep = shoot({ x: 0, z: HALF_L });
+  ok(deep.g.lastShotBy.you === 'スピンショット', 'vs a baseliner an uncharged topspin stays a spin shot');
+  ok(heightAt(deep.ball, foe.z) > 1.2, 'and that ordinary topspin would sail past a net player at chest height');
+  // ネットへ詰めてくる途中（cpuNetRush）の cpu は、まだ FOE_Z より後ろにいてもディップの相手になる
+  // （ユーザー報告「ベースラインから打つディップが初めから浮いていて、スマッシュで叩かれる」：
+  // 打つ瞬間はまだ後ろにいるので、ふつうの溜めなしトップスピン＝頂点 4.7m の山なりになっていた）
+  {
+    const origRandom = Math.random;
+    Math.random = () => 0.5;
+    try {
+      const g = new R.Game({ input: fakeInput, hooks: noHooks });
+      g.start(false);
+      Object.assign(g, { phase: 'rally', serveInFlight: false, wind: 0, cpuNetRush: true });
+      g.you.x = 0; g.you.z = -HALF_L;
+      Object.assign(g.cpu, { x: 0.3, z: DIP.FOE_Z + 3 });
+      Object.assign(g.ball, { x: 0, y: 0.9, z: -HALF_L + 0.3, live: true, bounces: 1, last: 'cpu', wind: 0 });
+      g.you.chargeSpin = 'top'; g.you.swingCharge = 0; heldAsCharged(g); g.you.chargeStroke = 'forehand';
+      g.hit('you');
+      ok(g.lastShotBy.you === 'ディップ', `a CPU still rushing in is a dip target, got ${g.lastShotBy.you}`);
+      let smashed = false;
+      for (let i = 0; i < 240 && g.ball.last === 'you' && g.phase === 'rally'; i++) {
+        g.update(1 / 60);
+        if (g.ball.last === 'cpu') smashed = g.cpu.stroke === 'smash';
+      }
+      ok(!smashed, 'and the rushing CPU cannot smash it');
+      g.cpuNetRush = false;
+      ok(g.dipTarget() === null, 'a CPU that is not coming in stays out of dip range');
+    } finally {
+      Math.random = origRandom;
+    }
+  }
+  // ディップ／ドロップは「短く押してすぐ離した」1打。走っている間は溜めが増えないので、
+  // 溜め量で決めていた頃は、走らされて長く押した V／C も必ずディップ／ドロップになっていた
+  // （ユーザー報告「走らされて打つと溜められないので勝手にディップになる」）
+  {
+    const swingWhileRunning = (spin, heldT) => {
+      const g = new R.Game({ input: fakeInput, hooks: noHooks });
+      g.start(false);
+      Object.assign(g, { phase: 'rally', serveInFlight: false, wind: 0, cpuNetRush: true });
+      g.you.x = 0; g.you.z = -HALF_L;
+      Object.assign(g.cpu, { x: 0.3, z: DIP.FOE_Z - 1 });
+      Object.assign(g.ball, { x: 0, y: 0.9, z: -HALF_L + 0.3, live: true, bounces: 1, last: 'cpu', wind: 0 });
+      g.chargeStart(spin);
+      g.you.speed = R.config.PLAYER.SPEED; // 全力で走っている
+      for (let t = 0; t < heldT; t += 1 / 60) g.tickCharge(1 / 60);
+      g.chargeRelease();
+      g.hit('you');
+      return g;
+    };
+    const long = DIP.MAX_HOLD * 3;
+    const ranV = swingWhileRunning('top', long);
+    ok(ranV.you.swingCharge === 0, `precondition: no charge builds while running, got ${ranV.you.swingCharge}`);
+    ok(ranV.lastShotBy.you !== 'ディップ', `a long V press while running is not a dip, got ${ranV.lastShotBy.you}`);
+    ok(swingWhileRunning('top', DIP.MAX_HOLD / 2).lastShotBy.you === 'ディップ', 'a quick V tap while running still is');
+    ok(swingWhileRunning('slice', long).lastShotBy.you !== 'ドロップショット', 'the same for a long C press and the drop shot');
+    ok(swingWhileRunning('slice', R.config.DROP.MAX_HOLD / 2).lastShotBy.you === 'ドロップショット', 'while a quick C tap is a drop shot');
+  }
+  // ←→ は相手の正面からずらす
+  const right = predictLanding((({ ball: b }) => ({ ...b, px: b.x, py: b.y, pz: b.z }))(shoot(foe, { moveX: 1 })));
+  // 画面の → は世界座標では -x（INPUT_X_TO_WORLD）。ずれる向きではなく量を見る
+  ok(Math.abs(right.x - land.x) > DIP.AIM_X * 0.7, `aiming moves the dip off the body, got x=${right.x.toFixed(2)} vs ${land.x.toFixed(2)}`);
+  // ダブルスはネットに近い方（前衛）の足元を狙う
+  const dbl = shoot({ x: -1.5, z: 2.2 }, { doubles: true });
+  const dblLand = predictLanding({ ...dbl.ball, px: dbl.ball.x, py: dbl.ball.y, pz: dbl.ball.z });
+  ok(dbl.g.lastShotBy.you === 'ディップ' && Math.abs(dblLand.x + 1.5) < 0.6,
+    `in doubles the dip goes at the net man, got ${dbl.g.lastShotBy.you} x=${dblLand.x.toFixed(2)}`);
 }
 
 // --- ドロップは「たまに決まる」：定位置の CPU に対して、決まる割合が難易度と場面でなだらかに変わる ---
@@ -6365,7 +7103,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       Object.assign(g.ball, { x: x + 0.6, y: 0.8, z: fromZ, live: true, bounces: 1, last: 'cpu' });
       g.lastBallOwnerSeen = 'cpu';
       g.you.chargeSpin = 'slice';
-      g.you.swingCharge = 0;
+      g.you.swingCharge = 0; heldAsCharged(g);
       g.you.chargeStroke = 'forehand';
       g.hit('you');
       let result = null;
@@ -6546,6 +7284,122 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   //  下がって先回りし、待てた時間でフルパワーのスマッシュになっていた)
   const atNetZ = { x: 0, z: 1.5 };
   ok(smashApproach(lob, atNetZ, 1) === null, 'a high lob over a net player is left to bounce');
+  // 途中まで下がって残りが SMASH_RETREAT_MAX を切っても、打たれてからの合計で下がりすぎなら
+  // 先回りに切り替えない（打たせる側の aiCanReturnNow() は合計＝-runFwd で判定するため）。
+  // (退行テスト: 以前は今の位置からの距離だけを見ていたので、ネット際で抜かれた CPU が
+  //  途中から打点の真下へ走り込んで構え、結局振らずに見送ってからバウンド後に返していた)
+  const halfway = { x: 0, z: atNetZ.z + 3.5 };
+  ok(smashApproach(lob, halfway, 1) !== null,
+    'precondition: from halfway back, the rest of the way alone would be short enough to smash');
+  ok(smashApproach(lob, { ...halfway, runFwd: -3.5 }, 1) === null,
+    'but having already backed off from the net, the total retreat is too far: keep letting it bounce');
+}
+
+// --- CPU/AI：ネット際で頭上を抜かれたロブの下で、構えたまま見送らない（実際の試合の流れで） ---
+{
+  const g = new R.Game({ input: { moveX: 0, moveZ: 0, lob: true }, hooks: noHooks });
+  g.start();
+  g.windStrength = 0;
+  g.setWindVector();
+  g.phase = 'rally';
+  g.you.x = 0; g.you.z = -11;
+  g.cpu.x = 0; g.cpu.z = 2;
+  g.ball.x = 0.3; g.ball.y = 1.0; g.ball.z = -11; g.ball.bounces = 1; g.ball.live = true;
+  g.you.swingCharge = 0; heldAsCharged(g);
+  g.you.chargeSpin = 'flat';
+  g.hit('you');
+  let aimedAtSmash = false; let returned = null;
+  for (let i = 0; i < 60 * 5 && g.phase === 'rally' && !returned; i++) {
+    if (g.ball.bounces === 0 && R.ai.smashApproach(g.ball, g.cpu, 1)) aimedAtSmash = true;
+    const vz = g.ball.vz;
+    g.update(1 / 60);
+    if (vz > 0 && g.ball.vz < 0) returned = g.cpu.stroke;
+  }
+  ok(!aimedAtSmash, 'a net player lobbed deep never switches to waiting under the ball for a smash');
+  ok(returned && returned !== 'smash', `it runs back and plays it after the bounce instead, got ${returned}`);
+}
+
+// --- CPU/AI：頭上を抜かれた攻めのロブを追う途中で、打たせてもらえない球の前に立ち止まらない ---
+// (退行テスト: 追う側の「もう手が届くので待つ」(ai.inReachOf) が、打たせる側の
+//  aiCanReturnNow() を見ていなかった。ネットから下がらされた先で胸の高さを通る球に手が届くと
+//  0.1秒立ち止まり、振らせてもらえないまま頭上を素通りさせてから走り直していた
+//  ＝ユーザー報告「止まらなければ追いつきそうなのに、途中で止まってから打っている」)
+{
+  const g = new R.Game({ input: { moveX: 1, moveZ: 0, lob: true }, hooks: noHooks });
+  g.start();
+  g.windStrength = 0;
+  g.setWindVector();
+  g.phase = 'rally';
+  g.you.x = 0; g.you.z = -11;
+  g.cpu.x = 0; g.cpu.z = 1.5;
+  g.ball.x = 0.3; g.ball.y = 1.0; g.ball.z = -11; g.ball.bounces = 1; g.ball.live = true;
+  g.you.swingCharge = 1; heldAsCharged(g);
+  g.you.chargeSpin = 'flat';
+  g.hit('you');
+  let started = false; let stalled = 0;
+  for (let i = 0; i < 60 * 3 && g.phase === 'rally' && g.ball.bounces === 0; i++) {
+    g.update(1 / 60);
+    if (g.cpu.speed > 1) started = true;
+    else if (started && g.ball.bounces === 0 && g.ball.last === 'you') stalled++;
+  }
+  ok(started && stalled === 0, `the CPU keeps running back under the lob without stalling, stalled ${stalled} frames`);
+  ok(R.ai.aiCanReturnNow({ z: 7, runFwd: -5.5 }, { bounces: 0, y: 1.6, vy: -5 }, R.config.PLAYER.VOLLEY_Z) === false
+    && R.ai.chasePosition({ x: 0, y: 1.6, z: 7, vx: 0, vy: -5, vz: 15, bounces: 0, age: 1, spin: 'flat' }, 1,
+      { x: 0, z: 7.2, runFwd: -5.5, attr: { reach: 1 } }).z > 7.2,
+    'chasePosition does not stop in front of a ball it is not allowed to hit yet');
+}
+
+// --- CPU/AI：ロブを追って後ろ向きに下がるときだけ遅い（人間・ロブ以外・弾んだ後は従来どおり） ---
+// (退行テスト: 以前は後ろへも全速で下がれたうえ攻めのロブの頂点が 3.7m しかなく、ネット前の
+//  CPU は normal 以上でほぼ 100% 叩けた＝ユーザー報告「ロブで頭を越せたことが一度もない」)
+{
+  const { CPU } = R.config;
+  const g = new R.Game({ input: fakeInput, hooks: noHooks });
+  g.start();
+  g.phase = 'rally';
+  Object.assign(g.ball, { x: 0, y: 4, z: 0, vx: 0, vy: 1, vz: 12, live: true, bounces: 0, last: 'you', lob: true });
+  const mult = (dx, dz) => g.backpedalMult(g.cpu, dx, dz, Math.hypot(dx, dz));
+  ok(Math.abs(mult(0, 1) - CPU.BACKPEDAL_MULT) < 1e-9, `straight back under a lob is slower, got ${mult(0, 1)}`);
+  ok(mult(1, 0) === 1 && mult(0, -1) === 1, 'sideways or forward is not slowed');
+  g.ball.lob = false;
+  ok(mult(0, 1) === 1, 'backing up for a deep drive (not a lob) is not slowed');
+  g.ball.lob = true; g.ball.bounces = 1;
+  ok(mult(0, 1) === 1, 'chasing a lob after it bounced is not slowed');
+}
+
+// --- 攻めのロブ（フル溜め）は、ネットに詰めた normal の CPU の頭上をときどき抜ける ---
+{
+  const origRandom = Math.random;
+  let seed = 7;
+  Math.random = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  let win = 0; let smash = 0;
+  const N = 40;
+  try {
+    for (let i = 0; i < N; i++) {
+      const g = new R.Game({ input: { moveX: 0, moveZ: 0, lob: true }, hooks: noHooks });
+      g.start();
+      g.phase = 'rally';
+      g.serveInFlight = false;
+      g.wind = 0;
+      g.you.x = 0; g.you.z = -HALF_L;
+      Object.assign(g.cpu, { x: -1.5 + 3 * (i / N), z: 1.2 + 1.3 * ((i * 7) % N) / N });
+      g.cpuNetRush = true;
+      Object.assign(g.ball, { x: 0, y: 0.9, z: -HALF_L + 0.3, live: true, bounces: 1, last: 'cpu', wind: 0 });
+      g.you.chargeSpin = 'flat';
+      g.you.swingCharge = 1; heldAsCharged(g);
+      g.you.chargeStroke = 'forehand';
+      g.hit('you');
+      for (let k = 0; k < 400; k++) {
+        g.update(1 / 60);
+        if (g.ball.last === 'cpu') { if (g.cpu.stroke === 'smash') smash++; break; }
+        if (g.phase !== 'rally') { win++; break; }
+      }
+    }
+  } finally {
+    Math.random = origRandom;
+  }
+  ok(win >= N * 0.25, `an attacking lob gets over a normal CPU at the net sometimes, won ${win}/${N} (smashed ${smash})`);
+  ok(smash >= N * 0.1, `but it is not a sure thing either, smashed ${smash}/${N}`);
 }
 
 // --- CPU/AI：下がって叩くスマッシュは、落下点で待てていても弱い ---
@@ -6561,7 +7415,15 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     g.cpu.runFwd = runFwd;
     g.ball.x = 0.4; g.ball.y = CPU.SMASH_MIN_Y + 0.1; g.ball.z = z; g.ball.bounces = 0;
     g.ball.vx = 0; g.ball.vy = -5; g.ball.vz = 8;
-    g.hit('cpu');
+    // 狙い（横位置・深さ）の乱数で球速が数割ぶれ、まれに「奥からのほうが速い」が出て
+    // 落ちていた（6回に1回ほど）ので、乱数を中央値に固定して打ち方の違いだけを比べる。
+    const origRandom = Math.random;
+    Math.random = () => 0.5;
+    try {
+      g.hit('cpu');
+    } finally {
+      Math.random = origRandom;
+    }
     ok(g.cpu.stroke === 'smash', `precondition: the cpu smashes, got ${g.cpu.stroke}`);
     return Math.hypot(g.ball.vx, g.ball.vy, g.ball.vz);
   };
@@ -6890,7 +7752,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   const youFlight = (stroke, rating) => {
     setRating('you', stroke, rating);
     const g = new R.Game({ input: fakeInput, hooks: noHooks });
-    g.you.swingCharge = 1;
+    g.you.swingCharge = 1; heldAsCharged(g);
     return g.playerShot(stroke).flight;
   };
   try {
@@ -6900,7 +7762,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     resetRatings();
     setRating('you', 'forehand', SKILL_MAX);
     const g = new R.Game({ input: fakeInput, hooks: noHooks });
-    g.you.swingCharge = 1;
+    g.you.swingCharge = 1; heldAsCharged(g);
     ok(g.playerShot('backhand').flight > g.playerShot('forehand').flight,
       'a strong forehand does not make the backhand strong too');
   } finally { resetRatings(); }
@@ -7403,7 +8265,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   /** 必殺技は自動発動なので、専用の入力はない（いつもの無入力でよい） */
   const idle = { moveX: 0, moveZ: 0, lob: false };
   /** 「足を止めて溜めた1打」を作る（鷹の目のように溜め量が条件の技がある） */
-  const chargeUp = (g) => { g.chargeStart(); g.you.chargeTime = CHARGE.MAX_TIME; };
+  const chargeUp = (g) => { g.chargeStart(); g.you.chargeTime = CHARGE.MAX_TIME; g.you.holdTime = g.you.chargeTime; };
   /** 「ネット方向（+z）へ前へ詰めながら打つ」状態にする（ダンクスマッシュの条件） */
   const rushingIn = (g) => { g.you.fwd = SPECIAL.DUNK.MIN_FWD + 1; };
   /**
@@ -7574,9 +8436,9 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   {
     const scene = (g) => {
       g.you.z = -9;
-      ballAt(g, 1.0);
       chargeUp(g);      // 溜め（鷹の目の条件）
       draggedWide(g);   // 振り回されたフォアのトップスピン（バギーホイップの条件）
+      ballAt(g, 1.0);   // 振り回された先のフォア側（溜めている間のフォア/バックは今の球で決まる）
     };
     const both = rally(['hawkEye', 'buggyWhip']);
     scene(both);
@@ -7673,9 +8535,9 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   {
     const g = rally(['buggyWhip', 'hawkEye']);
     g.you.z = -9;
-    ballAt(g, 1.0);
     chargeUp(g);    // 振り回されたフォアのトップスピンを溜めて打つ場面＝
     draggedWide(g); // バギーホイップ（優先度が上）と鷹の目の両方が条件を満たす
+    ballAt(g, 1.0); // 振り回された先のフォア側
     ok(g.pickSpecial() === 'buggyWhip', `precondition: the buggy whip is picked first, got ${g.pickSpecial()}`);
     g.spendSpecial('buggyWhip');
     ok(g.usesLeft('buggyWhip') === 0 && g.usesLeft('hawkEye') === SPECIAL.USES_PER_GAME,
@@ -7890,7 +8752,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       const g = rally(['dunkSmash']);
       g.you.z = -3;
       ballAt(g, 2.6, 0.3, 0);
-      g.you.swingCharge = 1;
+      g.you.swingCharge = 1; heldAsCharged(g);
       g.you.special = special;
       g.hit('you');
       return Math.hypot(g.ball.vx, g.ball.vy, g.ball.vz);
@@ -8240,7 +9102,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       highBall(g, opt.y === undefined ? 1.8 : opt.y, opt.speed || 0);
       if (opt.fore) g.ball.x = g.you.x + RACKET_SIDE_YOU * 0.5; // フォアハンド側へ置き直す
       g.chargeStart(opt.spin || 'flat');
-      g.you.chargeTime = CHARGE.MAX_TIME * (opt.charge === undefined ? 0.6 : opt.charge);
+      g.you.chargeTime = CHARGE.MAX_TIME * (opt.charge === undefined ? 0.6 : opt.charge); g.you.holdTime = g.you.chargeTime;
       return g;
     };
 
@@ -8270,7 +9132,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       g.you.x = youX;
       g.ball.x = youX - RACKET_SIDE_YOU * 0.5;
       g.you.special = 'jackknife';
-      g.you.swingCharge = 0.6;
+      g.you.swingCharge = 0.6; heldAsCharged(g);
       g.hit('you');
       return {
         land: R.physics.predictLanding(g.ball),
@@ -8326,15 +9188,20 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       // 溜めキーを離す前に跳び始める
       g.specialArmed = g.specialAim();
       g.tickLeap();
-      ok(g.you.leap && g.you.leap.kind === 'jackknife' && g.you.leap.t === JACK.LEAP_T,
+      const jackSpan = g.leapTiming('jackknife').span;
+      ok(g.you.leap && g.you.leap.kind === 'jackknife' && g.you.leap.t === jackSpan,
         `the leap starts while still charging, got ${JSON.stringify(g.you.leap)}`);
       ok(g.you.charging && g.you.anim === 0 && g.you.stroke !== 'jackknife',
         `before releasing: still charging, no swing yet (${g.you.stroke}/${g.you.anim})`);
       // 踏み切りぶん進めてから離すと、当たるころにはもう跳び上がっている
-      const rise = JACK.LEAP_T * JACK.LEAP_RISE;
+      const rise = jackSpan * g.you.leap.rise;
+      // 頂点までは実際の重力で √(2h/g)（以前は 0.12秒＝重力の約6倍で跳び上がっていた）
+      const jackUp = Math.sqrt(2 * R.config.SWING.JACK.JUMP_H / R.config.PHYSICS.REAL_G);
+      ok(Math.abs(rise - jackUp) < 1e-9 && jackSpan - rise >= jackUp - 1e-9,
+        `the jackknife rises and falls as real gravity says (${jackUp.toFixed(3)}s each way), got ${rise}/${jackSpan}`);
       for (let i = 0; i < Math.round(rise * 60); i++) g.update(1 / 60);
       // 1コマ(1/60秒)ぶんのスラック：跳躍は毎フレーム dt ずつ減るので端数が出る
-      ok(g.you.leap && g.you.leap.t <= JACK.LEAP_T - rise + 1 / 60,
+      ok(g.you.leap && g.you.leap.t <= jackSpan - rise + 1 / 60,
         `the leap keeps running on its own clock, got ${g.you.leap && g.you.leap.t.toFixed(3)}`);
 
       // 技が乗らない普通の1打では跳ばない
@@ -8364,7 +9231,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
           spin: 'flat', wind: 0, curve: 0,
         });
         g.chargeStart('flat');
-        g.you.chargeTime = CHARGE.MAX_TIME * 0.6;
+        g.you.chargeTime = CHARGE.MAX_TIME * 0.6; g.you.holdTime = g.you.chargeTime;
       };
       const g = rally(['jackknife']);
       risingBall(g);
@@ -8935,7 +9802,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       const g = rally(specials, opt.input || idle);
       onTheRise(g, opt);
       g.chargeStart(opt.spin || 'flat');
-      g.you.chargeTime = CHARGE.MAX_TIME * (opt.charge || 0);
+      g.you.chargeTime = CHARGE.MAX_TIME * (opt.charge || 0); g.you.holdTime = g.you.chargeTime;
       return g;
     };
     const picked = (opt, specials) => scene(opt, specials).pickSpecial();
@@ -9023,7 +9890,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       const g = rally(['rising'], opt.input || idle);
       onTheRise(g, opt);
       if (opt.cpuX !== undefined) g.cpu.x = opt.cpuX;
-      g.you.swingCharge = opt.charge || 0;
+      g.you.swingCharge = opt.charge || 0; heldAsCharged(g);
       g.you.chargeSpin = 'flat';
       g.you.special = opt.special === undefined ? 'rising' : opt.special;
       g.hit('you');
@@ -9110,7 +9977,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
         }
         return seen.join(',');
       };
-      ok(rally(ALL).aiMoves().indexOf('rising') !== -1, 'hard gives the AI the rising shot');
+      ok(rally(ALL).aiMoves('cpu').indexOf('rising') !== -1, 'hard gives the AI the rising shot');
       ok(aiPicks(aiScene()) === 'rising', `the AI takes the ball on the rise, got ${aiPicks(aiScene())}`);
       ok(aiPicks(aiScene({ since: RISING.MAX_SINCE + 0.1 })) === '', 'but not a ball that has been up a while');
       ok(aiPicks(aiScene({ vy: -1 })) === '', 'nor one that is dropping');
@@ -9508,9 +10375,15 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     {
       const { PLAYER } = R.config;
       /** 難易度 extreme の状態でひとつ確かめて、必ず normal へ戻す */
+      // 技そのものの動きを確かめるため、AI 3人の持ち技は全10種にしておく（選手ごとの持ち技は下で別に見る）
+      const AI_SLOTS = ['cpu', 'cpuMate', 'youMate'];
       const onExtreme = (fn) => {
         applyCpuLevel('extreme');
-        try { fn(); } finally { applyCpuLevel('normal'); }
+        AI_SLOTS.forEach((who) => R.config.SPECIAL_SIGNATURES[who].splice(0, Infinity, ...SP.AI.MOVES_ALL));
+        try { fn(); } finally {
+          applyCpuLevel('normal');
+          AI_SLOTS.forEach((who) => R.config.applySpinPref(who, R.config.CHARACTER_DEFAULT));
+        }
       };
       /** cpu 側へ向かってくる球のある、ラリー中のゲーム（ball.age は反応済みの値にしておく） */
       const cpuRally = () => {
@@ -9524,18 +10397,17 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       // 技の一覧と回数：extreme は全9種、hard は守備範囲を広げない7種
       onExtreme(() => {
         const g = rally(ALL);
-        ok(g.aiMoves().length === R.config.SPECIAL_MOVES.length,
-          `extreme gives the AI every move, got ${g.aiMoves().join(',')}`);
-        ok(g.aiMoves().indexOf('shukuchi') !== -1 && g.aiMoves().indexOf('divingVolley') !== -1,
+        ok(g.aiMoves('cpu').length === R.config.SPECIAL_MOVES.length,
+          `the champion's signature is every move, got ${g.aiMoves('cpu').join(',')}`);
+        ok(g.aiMoves('cpu').indexOf('shukuchi') !== -1 && g.aiMoves('cpu').indexOf('divingVolley') !== -1,
           'including the two that hard withholds (the dash and the diving volley)');
         ok(CPU.SPECIAL_USES > SP.USES_PER_GAME,
           `and more than one use of each per game, got ${CPU.SPECIAL_USES}`);
-        ok(g.aiMoves().every((m) => g.usesLeft(m, 'cpu') === CPU.SPECIAL_USES),
+        ok(g.aiMoves('cpu').every((m) => g.usesLeft(m, 'cpu') === CPU.SPECIAL_USES),
           `every move starts with that budget, got ${JSON.stringify(g.cpu.specialUses)}`);
       });
       // 選び直したら前の難易度の持ち分は残らない（extreme → hard で縮地が使えたままにならない）
-      {
-        applyCpuLevel('extreme');
+      onExtreme(() => {
         const g = rally(ALL);
         applyCpuLevel('hard');
         g.refreshSpecials();
@@ -9543,7 +10415,53 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
           `switching back to hard takes the extra moves away, got ${JSON.stringify(g.cpu.specialUses)}`);
         ok(g.usesLeft('hawkEye', 'cpu') === SP.USES_PER_GAME,
           'and puts the remaining ones back on the hard budget');
-        applyCpuLevel('normal');
+      });
+
+      // 選手ごとの持ち技（要望: extreme のとき CPU 選手ごとに必殺技を割り当て、選手を選べば自動で決まる）
+      {
+        const { CHARACTERS, SPECIAL_SIGNATURES, applyCharacter, applySpinPref, CHARACTER_DEFAULT } = R.config;
+        CHARACTERS.forEach((c) => {
+          ok(Array.isArray(c.specials) && c.specials.length > 0
+            && c.specials.every((m) => SP.AI.MOVES_ALL.indexOf(m) !== -1),
+          `${c.key} has a signature made of real moves, got ${c.specials}`);
+        });
+        const champ = CHARACTERS.find((c) => c.champion);
+        ok(champ.specials.length === SP.AI.MOVES_ALL.length, 'the champion carries every move');
+        ok(CHARACTERS.filter((c) => !c.champion).every((c) => c.specials.length < SP.AI.MOVES_ALL.length),
+          'everyone else carries only some of them');
+        ok(SPECIAL_SIGNATURES.cpu.join() === SP.AI.MOVES_ALL.filter((m) => CHARACTERS[0].specials.indexOf(m) !== -1).join(),
+          `the default player's signature is set from the start, got ${SPECIAL_SIGNATURES.cpu}`);
+
+        applyCpuLevel('extreme');
+        try {
+          const speedster = CHARACTERS.find((c) => c.key === 'speedster');
+          const big = CHARACTERS.find((c) => c.key === 'bigServer');
+          applyCharacter('cpu', speedster.key);
+          applyCharacter('cpuMate', big.key);
+          const g = rally([]); // 自分は技を1つも選んでいない
+          ok(g.aiSpecialsOn(), 'on extreme the AI uses its moves even when you equip none');
+          ok(g.aiMoves('cpu').join() === SP.AI.MOVES_ALL.filter((m) => speedster.specials.indexOf(m) !== -1).join(),
+            `picking a player sets its moves in priority order, got ${g.aiMoves('cpu')}`);
+          ok(g.aiMoves('cpuMate').join() !== g.aiMoves('cpu').join(), 'each slot keeps its own player\'s moves');
+          ok(SP.AI.MOVES_ALL.every((m) => (g.usesLeft(m, 'cpu') > 0) === (speedster.specials.indexOf(m) !== -1)),
+            `only those moves get a budget, got ${JSON.stringify(g.cpu.specialUses)}`);
+          // 持っていない技は条件がそろっても出ない（ビッグサーバーは縮地を持たない）
+          const bigOnCpu = rally([]);
+          applyCharacter('cpu', big.key);
+          bigOnCpu.refreshSpecials();
+          ok(bigOnCpu.usesLeft('shukuchi', 'cpu') === 0 && bigOnCpu.usesLeft('dunkSmash', 'cpu') === CPU.SPECIAL_USES,
+            `a player without the dash never gets one, got ${JSON.stringify(bigOnCpu.cpu.specialUses)}`);
+          // カスタムはもとにした選手の持ち技を引き継ぐ（main.js はカスタムでも applySpinPref で揃える）
+          applySpinPref('cpu', speedster.key);
+          ok(SPECIAL_SIGNATURES.cpu.indexOf('shukuchi') !== -1, 'a custom player keeps its base player\'s moves');
+          applyCpuLevel('hard');
+          const hardGame = rally([]);
+          ok(!hardGame.aiSpecialsOn() && hardGame.aiMoves('cpu') === SP.AI.MOVES,
+            'hard is unchanged: shared moves, and none unless you equip some');
+        } finally {
+          applyCpuLevel('normal');
+          ['cpu', 'cpuMate'].forEach((who) => applyCharacter(who, CHARACTER_DEFAULT));
+        }
       }
 
       // 飛びつきボレー：普通のリーチでは届かないノーバウンドに手が届く（その代わり硬直が長い）
@@ -9736,7 +10654,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
           if (g.phase === 'serve' && g.server === 'you') tap(g);
           if (g.phase === 'rally' && i % 6 === 0) tap(g);
           g.update(1 / 60);
-          g.aiMoves().forEach((m) => {
+          g.aiMoves('cpu').forEach((m) => {
             minUses = Math.min(minUses, g.usesLeft(m, 'cpu'));
             maxUses = Math.max(maxUses, g.usesLeft(m, 'cpu'));
           });
@@ -10368,7 +11286,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
 // 当たった瞬間（hit()）から跳んでいた。人間（tickLeap()）と同じく、当たる踏み切りぶん前から跳ぶ。
 {
   const { applyCpuLevel, SPECIAL: SP } = R.config;
-  const RISE = SP.JACK.LEAP_T * SP.JACK.LEAP_RISE; // 踏み切りから頂点まで
+  const RISE = Math.sqrt(2 * R.config.SWING.JACK.JUMP_H / R.config.PHYSICS.REAL_G); // 踏み切りから頂点まで
   /** CPU のバックハンド側（world -x）へ、ゆるく高く弾む球を1本送って、打つまで進める */
   const highToBackhand = (commit) => {
     const g = new R.Game({ input: fakeInput, hooks: noHooks });
@@ -10394,6 +11312,8 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     return { g, leaptBeforeHit, airborneAtHit };
   };
   applyCpuLevel('extreme');
+  // ジャックナイフを持ち技にしていない既定の選手でも確かめられるよう、全10種を持たせておく
+  R.config.SPECIAL_SIGNATURES.cpu.splice(0, Infinity, ...SP.AI.MOVES_ALL);
   try {
     const jack = highToBackhand(true);
     ok(jack.g.cpu.stroke === 'jackknife', `precondition: the AI jackknifes this ball, got ${jack.g.cpu.stroke}`);
@@ -10407,6 +11327,7 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
       `without the roll the AI neither jumps nor jackknifes, got ${plain.g.cpu.stroke}`);
   } finally {
     applyCpuLevel('normal');
+    R.config.applySpinPref('cpu', R.config.CHARACTER_DEFAULT);
   }
 }
 
@@ -10415,7 +11336,6 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
 // （立って届く高さなら跳ばない）、ダンクにするかも跳ぶときに決まる。
 {
   const { applyCpuLevel, SPECIAL: SP, SWING: SW } = R.config;
-  const RISE = R.config.PLAYER.SMASH_LEAP_T * R.config.PLAYER.SMASH_LEAP_RISE;
   const DUNK_LIFT = SW.SMASH_JUMP_H * SP.DUNK.JUMP_MULT;
   /** ネットへ詰めている CPU へ、頭上を越えそうな山なりの球を1本送って、打つまで進める */
   const lobAtNet = (dunk) => {
@@ -10436,32 +11356,41 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
     let leaptBeforeHit = false;
     let airborneAtHit = null;
     let lift = null;
+    let apexAt = null;
+    let span = null;
     for (let f = 0; f < 240 && g.ball.last === 'you'; f++) {
       g.update(1 / 60);
       if (g.ball.last === 'cpu') {
         airborneAtHit = g.cpu.leap ? g.cpu.leap.span - g.cpu.leap.t : null;
+        apexAt = g.cpu.leap ? g.cpu.leap.span * g.cpu.leap.rise : null;
+        span = g.cpu.leap ? g.cpu.leap.span : null;
         lift = g.cpu.leap ? g.cpu.leap.lift : null;
       } else if (g.cpu.leap) {
         leaptBeforeHit = true;
       }
     }
-    return { g, leaptBeforeHit, airborneAtHit, lift };
+    return { g, leaptBeforeHit, airborneAtHit, lift, apexAt, span };
   };
-  const atTop = (t) => t !== null && t >= RISE - 1 / 60 && t <= RISE + 2 / 60;
+  // ダンクは跳ぶ高さから実際の重力で長さが決まる（頂点まで √(2h/g)）
+  const DUNK_RISE = Math.sqrt(2 * DUNK_LIFT / R.config.PHYSICS.REAL_G);
+  // 頂点の時刻は跳ぶ高さで変わる（頂点まで √(2h/g)、最低 SMASH_WINDUP_T）
+  const atTop = (t, rise) => t !== null && rise !== null && t >= rise - 1 / 60 && t <= rise + 2 / 60;
   applyCpuLevel('hard');
   try {
     const smash = lobAtNet(false);
     ok(smash.g.cpu.stroke === 'smash' && smash.g.cpu.special === null,
       `precondition: the AI smashes this lob, got ${smash.g.cpu.stroke}/${smash.g.cpu.special}`);
     ok(smash.leaptBeforeHit, 'the AI is already in the air before it smashes');
-    ok(atTop(smash.airborneAtHit),
-      `and meets the ball at the top of the jump (${RISE.toFixed(3)}s after take-off), got ${smash.airborneAtHit}`);
+    ok(atTop(smash.airborneAtHit, smash.apexAt),
+      `and meets the ball at the top of the jump (${smash.apexAt}s after take-off), got ${smash.airborneAtHit}`);
     ok(smash.lift > 0 && smash.lift < DUNK_LIFT * 0.5,
       `a plain smash jumps only as high as the contact needs, got ${smash.lift}`);
     const dunk = lobAtNet(true);
     ok(dunk.g.cpu.special === 'dunkSmash', `with the roll it is a dunk, got ${dunk.g.cpu.special}`);
-    ok(dunk.leaptBeforeHit && atTop(dunk.airborneAtHit),
-      `the dunk is also jumped before it is hit, got ${dunk.airborneAtHit}`);
+    ok(dunk.leaptBeforeHit && atTop(dunk.airborneAtHit, DUNK_RISE),
+      `the dunk is also jumped before it is hit, at the top (${DUNK_RISE.toFixed(3)}s), got ${dunk.airborneAtHit}`);
+    ok(Math.abs(dunk.apexAt - DUNK_RISE) < 0.02 && dunk.span - dunk.apexAt >= DUNK_RISE - 0.02,
+      `and stays in the air as long as real gravity says (${DUNK_RISE.toFixed(3)}s each way), got ${dunk.apexAt}/${dunk.span}`);
     ok(Math.abs(dunk.lift - DUNK_LIFT) < 0.02, `and at the dunk height, got ${dunk.lift} vs ${DUNK_LIFT}`);
   } finally {
     applyCpuLevel('normal');
@@ -10516,6 +11445,224 @@ function tossAndHit(g, holdFrames = 0, spin = 'flat', kick = false) {
   ok(g.match.tiebreak === true, `3-3 enters a tiebreak in a 3-game set, got tiebreak=${g.match.tiebreak}`);
   ok(calls.some((sub) => sub && sub.includes('3-3 タイブレーク')),
     `the call names the real score (3-3), got ${JSON.stringify(calls)}`);
+  RULES.SET_GAMES = saved.games;
+  RULES.SETS_TO_WIN = saved.sets;
+}
+
+// --- 叩けるロブが上がってきたら、溜めていなくても半身になって逆手で指す（スマッシュの構え） ---
+{
+  const g = new R.Game({ input: fakeInput, hooks: noHooks });
+  g.start(false, 'you');
+  g.phase = 'rally';
+  g.you.charging = false;
+  g.smashHint = { x: 0, z: -2, y: 2.6, t: 0.8, ready: false, inTime: true };
+  g.updatePrep();
+  ok(g.you.prep === 'smash', `pointing at an incoming lob uses the smash wind-up: ${g.you.prep}`);
+  g.smashHint = { x: 0, z: -2, y: 2.6, t: 0.2, ready: false, inTime: false };
+  g.updatePrep();
+  ok(g.you.prep !== 'smash', `but not when it is too late to get there: ${g.you.prep}`);
+}
+
+// --- Space（skipPause）で演出の「間」を切り上げる：ポイント間・フォールトの後・締めのカットの前 ---
+// ユーザー要望「全ての演出は Space キーで飛ばせるように」
+{
+  const { FINALE } = R.config;
+  const g = new R.Game({ input: fakeInput, hooks: noHooks });
+  g.start(false, 'you');
+  ok(!g.skipPause(), 'nothing to skip while waiting to serve');
+
+  // ポイントが決まった後の一拍（コール・感情表現・ボールボーイの片付け）
+  g.phase = 'rally';
+  g.ball.live = true;
+  g.ball.last = 'you';
+  g.endPoint('you', 'ツーバウンド');
+  ok(g.phase === 'over', `precondition: the point is over, got ${g.phase}`);
+  g.update(1 / 60);
+  ok(g.phase === 'over', 'precondition: the pause is still running');
+  ok(g.skipPause(), 'Space ends the pause after a point');
+  ok(g.phase === 'serve' && g.timers.every((t) => !t.tag) && g.looseBalls.length === 0 && g.ballKidLeft === 0,
+    `and the next point starts at once with the court cleared, got ${g.phase}`);
+  ok(['you', 'cpu'].every((w) => !g.actor(w).mood), 'and nobody is still celebrating');
+
+  // フォールトの後の一拍 → すぐにセカンドサーブ
+  g.serveNumber = 1;
+  g.phase = 'rally';
+  g.ball.live = true;
+  g.serveFault('ネット');
+  ok(g.phase === 'fault', `precondition: a fault, got ${g.phase}`);
+  ok(g.skipPause() && g.phase === 'serve' && g.serveNumber === 2,
+    `Space goes straight to the second serve, got ${g.phase}/${g.serveNumber}`);
+
+  // 試合が決まってから締めのカットに入るまで → すぐ締めのカット（カット自体は次の Space で飛ぶ）
+  const f = new R.Game({ input: fakeInput, hooks: noHooks });
+  f.start(false, 'you');
+  f.beginFinale('you', null);
+  ok(!f.finale.cut, 'precondition: the finale cut has not started yet');
+  ok(f.skipPause() && f.finale.cut, `Space starts the finale cut at once (instead of after ${FINALE.DELAY}s)`);
+  ok(!f.skipPause() && !f.finale.done, 'and one press does not also skip the cut itself');
+}
+
+// --- 選手ごとの「好む球種」：選手を選ぶと CPU/AI のサーブ・ストロークの球種の割合が変わる ---
+{
+  const { CHARACTERS, SPIN_PREFS, applyCharacter, applySpinPref, resetRatings, setRating, spinMix } = R.config;
+  for (const c of CHARACTERS) {
+    if (!c.spin) continue;
+    for (const kind of ['serve', 'stroke']) {
+      const m = c.spin[kind];
+      ok(Math.abs(m.flat + m.top + m.slice - 1) < 1e-9, `${c.key}.spin.${kind} adds up to 1`);
+    }
+  }
+  // オールラウンダー（既定）は好みを持たない＝これまでどおりの混ぜ方
+  resetRatings();
+  ok(SPIN_PREFS.cpu.serve === null && SPIN_PREFS.cpu.stroke === null, 'the default player has no spin preference');
+  const def = spinMix(null, 'serve');
+  ok(Math.abs(def.flat - R.config.CPU.SPIN_FLAT_CHANCE) < 1e-9 && Math.abs(def.flat + def.top + def.slice - 1) < 1e-9,
+    'spinMix(null) reproduces the default mix');
+
+  applyCharacter('cpu', 'bigServer');
+  const big = CHARACTERS.find((c) => c.key === 'bigServer').spin;
+  ok(SPIN_PREFS.cpu.serve === big.serve && SPIN_PREFS.cpu.stroke === big.stroke, 'picking a player sets their spin preference');
+  // カスタムのつまみを動かしても、好みは選んでいた選手のまま
+  setRating('cpu', 'serve', 1);
+  ok(SPIN_PREFS.cpu.serve === big.serve, 'tweaking ratings (custom) keeps the base player\'s preference');
+  applySpinPref('cpu', 'nobody');
+  ok(SPIN_PREFS.cpu.serve === null, 'an unknown base falls back to the default mix');
+
+  // aiSpin() は好みの割合どおりに引く。セカンドサーブには効かない
+  const share = (fn, n = 6000) => {
+    const c = { flat: 0, top: 0, slice: 0 };
+    for (let i = 0; i < n; i++) c[fn()]++;
+    return { flat: c.flat / n, top: c.top / n, slice: c.slice / n };
+  };
+  const pref = { flat: 0.2, top: 0.2, slice: 0.6 };
+  const got = share(() => R.ai.aiSpin(false, 0, true, 0, pref));
+  ok(['flat', 'top', 'slice'].every((k) => Math.abs(got[k] - pref[k]) < 0.03),
+    `aiSpin follows the preference: ${JSON.stringify(got)}`);
+  const second = share(() => R.ai.aiSpin(true, 0, false, 0, { flat: 1, top: 0, slice: 0 }));
+  ok(Math.abs(second.flat - SERVE.SECOND_FLAT_CHANCE) < 0.03,
+    `the second serve ignores the preference: flat=${second.flat.toFixed(2)}`);
+
+  // 実際の試合の1本目：ビッグサーバーはオールラウンダーよりフラットが多い
+  const flatServes = (key) => {
+    applyCharacter('cpu', key);
+    let flat = 0;
+    for (let i = 0; i < 1500; i++) {
+      const g = new R.Game({ input: fakeInput, hooks: noHooks });
+      g.started = true;
+      g.server = 'cpu';
+      g.newPoint();
+      g.cpu.special = null;
+      g.serve('cpu');
+      if (g.ball.spin === 'flat' && !g.ball.kick) flat++;
+    }
+    return flat / 1500;
+  };
+  const bigFlat = flatServes('bigServer');
+  const stdFlat = flatServes('standard');
+  ok(bigFlat > stdFlat + 0.1, `the big server hits more flat first serves: ${bigFlat.toFixed(2)} vs ${stdFlat.toFixed(2)}`);
+  resetRatings();
+}
+
+// --- 能力値「サーブ」が高い CPU/AI ほど1本目をライン際へ狙う（浅い狙いは山なりに持ち上げられて遅くなる） ---
+// (退行テスト: 以前は誰でも DEPTH_AI_MAX まで浅く引いていたため、ビッグサーバーでも
+//  1本目の平均がオールラウンダーより +10km/h ほどしか速くならなかった)
+{
+  const { applyCharacter, resetRatings, setRating, ATTRS, CPU: C } = R.config;
+  resetRatings();
+  ok(ATTRS.cpu.serveDepth === 1, 'serve 3 keeps the usual depth range');
+  setRating('cpu', 'serve', 1);
+  ok(ATTRS.cpu.serveDepth === 1, 'a weak server does not aim shallower than usual');
+  setRating('cpu', 'serve', 5);
+  ok(Math.abs(SERVE.DEPTH_AI_MAX * ATTRS.cpu.serveDepth - SERVE.DEPTH_AI_MAX_STRONG) < 1e-9,
+    'serve 5 narrows the depth to DEPTH_AI_MAX_STRONG');
+
+  const firstServes = (key) => {
+    applyCharacter('cpu', key);
+    const depths = [];
+    const speeds = [];
+    for (let i = 0; i < 800; i++) {
+      let kmh = null;
+      const g = new R.Game({ input: fakeInput, hooks: { ...noHooks, serveSpeed: (v) => { kmh = v; } } });
+      g.started = true;
+      g.server = 'cpu';
+      g.newPoint();
+      g.cpu.special = null;
+      g.serve('cpu');
+      const L = R.physics.predictLanding(g.ball);
+      // 外す抽選（CPU_FIRST_MISS）・ネット掛かりの1本は除き、ボックスに入る狙いだけを見る
+      if (L.net || Math.abs(L.x) > HALF_W || L.z > 0 || L.z < -COURT.SERVICE || -L.z < 2) continue;
+      depths.push(COURT.SERVICE + L.z);
+      speeds.push(kmh);
+    }
+    const avg = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+    return { maxDepth: Math.max(...depths), kmh: avg(speeds) };
+  };
+  R.config.applyCpuLevel('hard');
+  const std = firstServes('standard');
+  const big = firstServes('bigServer');
+  R.config.applyCpuLevel('normal');
+  ok(big.maxDepth <= SERVE.DEPTH_AI_MAX_STRONG + 0.15 && std.maxDepth > 1.5, // 0.15＝着地予測の刻みと、サーブの風・回転による数cmのずれ
+    `the big server lands first serves near the service line: max ${big.maxDepth.toFixed(2)}m (standard ${std.maxDepth.toFixed(2)}m)`);
+  ok(big.kmh > std.kmh + 25,
+    `and the big server's first serve is clearly faster: ${big.kmh.toFixed(0)} vs ${std.kmh.toFixed(0)}km/h`);
+  resetRatings();
+}
+
+// --- トーナメント：8人の組み合わせ、勝ち上がり、自分以外の対戦の結果 ---
+{
+  const { createTournament, opponentOf, recordResult, winChance } = R.tournament;
+  const { TOURNAMENT, CHARACTERS, RULES } = R.config;
+  const saved = { games: RULES.SET_GAMES, sets: RULES.SETS_TO_WIN };
+  R.config.applyMatchFormat(3, 3); // 3ゲーム先取の3セットマッチ（2セット先取）
+  /** 1セットのゲーム数として scoring.js の決まり方で起こりうるか（勝った側 w・負けた側 l） */
+  const validSet = (w, l) => (w === 3 && l <= 1) || (w === 4 && (l === 2 || l === 3));
+  const validMatch = (m) => {
+    const aSets = m.sets.filter((s) => s.a > s.b).length;
+    const bSets = m.sets.length - aSets;
+    const last = m.sets[m.sets.length - 1];
+    const winnerIsA = m.winner === m.a;
+    return Math.max(aSets, bSets) === RULES.SETS_TO_WIN && (aSets > bSets) === winnerIsA
+      && (last.a > last.b) === winnerIsA
+      && m.sets.every((s) => validSet(Math.max(s.a, s.b), Math.min(s.a, s.b)));
+  };
+  for (const you of ['standard', 'champion', 'custom']) {
+    const t = createTournament(you);
+    const keys = t.entrants.map((e) => e.key);
+    ok(keys.length === TOURNAMENT.SIZE && new Set(keys).size === keys.length && keys[0] === you,
+      `tournament (${you}): ${TOURNAMENT.SIZE} distinct entrants with you first: ${keys}`);
+    ok(t.entrants.slice(1).every((e) => !e.you && CHARACTERS.some((c) => c.key === e.key)),
+      `tournament (${you}): opponents are roster characters`);
+    ok(you === 'champion' ? keys.indexOf('champion') === 0 : keys[keys.length - 1] === 'champion',
+      `tournament (${you}): the top seed sits at the far end of the draw (meets you only in the final)`);
+  }
+  {
+    // 3連勝で優勝。毎回の相手は前の回戦の勝者で、自分以外の試合も全部決まっている
+    const t = createTournament('standard');
+    const met = [];
+    for (let r = 0; r < TOURNAMENT.ROUNDS.length; r++) {
+      const opp = opponentOf(t);
+      met.push(opp.key);
+      const status = recordResult(t, true, [{ you: 3, cpu: 1 }, { you: 4, cpu: 3 }]);
+      ok(status === (r === TOURNAMENT.ROUNDS.length - 1 ? 'champion' : 'playing'),
+        `tournament: status after winning round ${r + 1}: ${status}`);
+      ok(t.rounds[r].every((m) => m.winner != null && (m.winner === 0 || validMatch(m))),
+        `tournament: every match of round ${r + 1} is decided with a valid score`);
+    }
+    ok(t.champion === 0 && opponentOf(t) === null, 'tournament: champion after three wins');
+    ok(new Set(met).size === met.length, `tournament: a different opponent each round: ${met}`);
+  }
+  {
+    // 初戦で負けたら敗退。残りの回戦も最後まで決まり、優勝者が出る
+    const t = createTournament('standard');
+    ok(recordResult(t, false, [{ you: 1, cpu: 3 }, { you: 2, cpu: 4 }]) === 'eliminated', 'tournament: eliminated after a loss');
+    ok(t.rounds.length === TOURNAMENT.ROUNDS.length && t.rounds.every((round) => round.every((m) => m.winner != null)),
+      'tournament: the rest of the draw is played out after you are eliminated');
+    ok(t.champion != null && t.champion !== 0 && opponentOf(t) === null, 'tournament: someone else wins it');
+    ok(t.rounds[0][0].winner === 1 && t.rounds[0][0].sets[0].a === 1 && t.rounds[0][0].sets[0].b === 3,
+      'tournament: your own score is recorded from your side');
+  }
+  ok(Math.abs(winChance('bigServer', 'speedster') - 0.5) < 1e-9 && winChance('champion', 'standard') > 0.9,
+    `tournament: equal characters are even, the champion is a heavy favourite (${winChance('champion', 'standard').toFixed(2)})`);
   RULES.SET_GAMES = saved.games;
   RULES.SETS_TO_WIN = saved.sets;
 }

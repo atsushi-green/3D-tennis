@@ -6,10 +6,11 @@
   'use strict';
 
   const {
-    CAMERA, FX, PLAYER, SPECIAL, THEME, REPLAY, HIGHLIGHT, HALF_L, LINE_CALL, BALL_MARK, SURFACE, MATCH_POINT, FINALE, NIGHT,
+    CAMERA, EMOTION, FX, OFFICIALS, PLAYER, SPECIAL, SWING, THEME, REPLAY, HIGHLIGHT, HALF_L, LINE_CALL, BALL_MARK, SURFACE, MATCH_POINT, FINALE, NIGHT,
   } = RallyOne.config;
   const { lerp, clamp } = RallyOne.math;
   const scene3d = RallyOne.scene;
+  const ease = (u) => u * u * (3 - 2 * u);
 
   /**
    * 通常カメラの横位置（本体 pos・注視点 look）。ダブルスサイドラインの内側では
@@ -37,8 +38,12 @@
     const flags = scene3d.createFlags();
     // 観客（マッチポイントの演出・試合が決まった後に沸く。updateCrowd() に盛り上がりの度合いを渡す）
     const crowd = scene3d.createCrowd();
-    venue.add(officials, ballMarks.group, crowd, flags, stage.sun);
-    scene.add(court, scene3d.createNet(), venue);
+    // スコアボード（main.js が setScoreboard で中身を渡す）。会場と一緒に回る
+    const scoreboards = scene3d.createScoreboards();
+    venue.add(officials, ballMarks.group, crowd, flags, scoreboards.group, stage.sun);
+    // ネットはコートと同じく点対称なので会場の側に入れない（ゲームの座標のまま揺らせる）
+    const net = scene3d.createNet();
+    scene.add(court, net, venue);
     // 時間帯と天候（照明塔・星・雨粒・コートのシート・濡れたコート）
     const weather = scene3d.createWeather(stage);
 
@@ -123,7 +128,296 @@
 
     const NO_TRAIL = []; // ラリー中は軌跡を隠す（毎フレーム確保しないよう使い回す）
 
-    function syncCamera(player, dt) {
+    // 視点（スタート画面の「視点」）。'first' の間、いつもの画面だけ自分の選手の目から映す
+    let view = 'third';
+    let viewChanged = false; // 切り替えた直後の1フレームは寄せずに瞬時に置く
+    const fpEye = new THREE.Vector3();
+    const fpLook = new THREE.Vector3();    // いま見ている点（寄せた後）
+    const fpTarget = new THREE.Vector3();  // このフレームで見たい点
+    const fpHead = new THREE.Vector3();
+    const fpGlance = new THREE.Vector3(); // ポイントの間に見るもの（betweenPoints）
+    const _dirA = new THREE.Vector3();
+    const _dirB = new THREE.Vector3();
+    const _ball = new THREE.Vector3();
+
+    /**
+     * 飛びつきボレーで体ごと飛び込んでいる度合い(0〜1)。飛び込みの形の効き（diveBody の legs）
+     * そのもの：踏み切りから伸び、伏せている間は1、起き上がりで0へ戻る。技が出ていなければ0。
+     */
+    function diveWeight() {
+      const body = you.userData.motion.dive;
+      return body ? body.legs : 0;
+    }
+
+    /**
+     * 一人称で効いている必殺技の演出の度合い（どれも0〜1。同時に2つは出ない）。
+     * - dive：飛びつきボレー（diveWeight）
+     * - tweener：ツイーナーで背を向けている度合い（scene/player.js#tweenerFlip）
+     * - dunk：ダンクスマッシュの跳躍の高さ（頂点で1）。ダンクだけが通常のスマッシュの跳躍の
+     *   上限（SWING.SMASH_JUMP_H）より高く跳ぶので、それで見分ける
+     * - dunkHitT：ダンクで打ってからの秒数（打つ前は -1）
+     */
+    function firstPersonFx(state) {
+      const p = state.you;
+      const leap = p.leap;
+      const dunking = !!leap && leap.kind === 'smash' && leap.lift > SWING.SMASH_JUMP_H + 1e-6;
+      const hit = dunking && p.anim > 0 && p.stroke === 'smash';
+      return {
+        dive: diveWeight(),
+        tweener: scene3d.tweenerFlip(p),
+        dunk: dunking ? clamp(you.position.y / leap.lift, 0, 1) : 0,
+        dunkHitT: hit ? PLAYER.SMASH_ANIM - p.anim : -1,
+      };
+    }
+
+    /**
+     * 一人称の目の位置（自分の選手の頭の少し後ろ。跳んだぶんだけ上がる）を fpEye に入れる。
+     * 必殺技の間は体と一緒に動く：
+     * - 飛びつきボレー：目を頭そのものへ寄せる＝球へ飛び込み、地面へ伏せ、起き上がる（DIVE）
+     * - ツイーナー：背を向けて体を折り、股の下から覗く低い目へ（TWEENER）
+     * - ダンクスマッシュ：跳躍よりさらに高く・前へ持ち上げる（DUNK）
+     */
+    function firstPersonEye(state, fx) {
+      const F = CAMERA.FIRST_PERSON;
+      fpEye.set(state.you.x, F.EYE_Y + you.position.y, state.you.z - F.BACK);
+      if (fx.dive > 0) {
+        const D = F.DIVE;
+        you.userData.rig.head.getWorldPosition(fpHead); // このフレームのポーズは当て終わっている
+        fpHead.y += D.EYE_UP;
+        fpEye.lerp(fpHead, fx.dive);
+        const p = scene3d.diveProgress(state.you);
+        const s = p === null ? -1 : (p - SWING.DIVE.LAND) / D.JOLT_SPAN;
+        if (s > 0 && s < 1) fpEye.y -= D.JOLT * Math.sin(Math.PI * s);
+      }
+      if (fx.tweener > 0) {
+        const T = F.TWEENER;
+        // 背を向けると頭は足元より自陣の奥（-z）側へ出る
+        fpEye.y = lerp(fpEye.y, T.EYE_Y + you.position.y, fx.tweener);
+        fpEye.z = lerp(fpEye.z, state.you.z - T.HEAD_FWD, fx.tweener);
+      }
+      if (fx.dunk > 0) {
+        fpEye.y += F.DUNK.EYE_BOOST * fx.dunk;
+        fpEye.z += F.DUNK.FWD * fx.dunk;
+      }
+      return fpEye;
+    }
+
+    /** ダンクスマッシュを打った瞬間の手応え（目の上下の揺れ(m)。寄せずにそのまま足す）。 */
+    function dunkShake(fx) {
+      const D = CAMERA.FIRST_PERSON.DUNK;
+      if (fx.dunkHitT < 0 || fx.dunkHitT > D.SHAKE_T) return 0;
+      const fade = 1 - fx.dunkHitT / D.SHAKE_T;
+      return D.SHAKE * fade * fade * Math.sin(fx.dunkHitT * D.SHAKE_HZ * Math.PI * 2);
+    }
+
+    /**
+     * 体と一緒に視界を傾ける（lookAt の後に呼ぶ）。
+     * - 飛びつきボレー：体の倒れ込みと同じ向き。体の rotation.z はワールドの z（＝前）まわり、
+     *   カメラのローカル z は後ろ向きなので符号を反転
+     * - ツイーナー：股の下から覗くので、背を向けた度合いだけ逆さまへ
+     */
+    function rollWithBody(fx) {
+      if (you.userData.motion.dive) camera.rotateZ(-you.rotation.z * CAMERA.FIRST_PERSON.DIVE.ROLL);
+      if (fx.tweener > 0) camera.rotateZ(Math.PI * fx.tweener);
+    }
+
+    /**
+     * 一人称の画角と近クリップ面。ラリー中は球を持っていないので近クリップ面を近づけ（RALLY_NEAR）、
+     * 構えたラケットや前へ伸ばした逆手を映す。目のすぐ先に地面（伏せた飛びつきボレー）や自分の脚
+     * （ツイーナー）があるときはさらに近づけ、ダンクスマッシュの跳躍の高さに応じて画角を広げる。
+     */
+    function firstPersonFov(state, fx) {
+      const F = CAMERA.FIRST_PERSON;
+      const base = state.phase === 'rally' ? F.RALLY_NEAR : F.NEAR;
+      const near = Math.min(
+        base,
+        fx.dive > 0 ? lerp(base, F.DIVE.NEAR, fx.dive) : base,
+        fx.tweener > 0 ? lerp(base, F.TWEENER.NEAR, fx.tweener) : base,
+      );
+      const fov = F.FOV + F.DUNK.FOV * fx.dunk;
+      setFov(fov, near);
+    }
+
+    /**
+     * 一人称の注視点。普段は相手コートの前方を見ていて、自分より前にある球は BALL_TRACK の
+     * 割合だけ目で追う（背後へ抜けた球・トスで真上にある球では振り向かない）。
+     * 高く上がった球だけは HIGH_TRACK の高さに応じて強く追い、ロブを見上げる。相手の打った
+     * 高い球は頭上を少し越えても（HIGH_BEHIND まで）真上を見上げて追う（後ろへは振り向かない）。
+     * 必殺技の間は球をいつもより強く追う（飛び込む球・股の下を抜ける球・叩き込んだ球）。
+     * ポイントの間は、見るもの（betweenPoints）のほうへ首を回す。
+     */
+    function firstPersonLook(state, out, fx, glance) {
+      const F = CAMERA.FIRST_PERSON;
+      const p = state.you;
+      const b = state.ball;
+      out.set(p.x * (1 - F.LOOK_X), F.LOOK_Y, p.z + F.LOOK_AHEAD);
+      if (b && ballMesh.visible) trackBall(out, p, b, fx);
+      const D = F.DUNK;
+      if (fx.dunkHitT >= 0 && fx.dunkHitT < D.NOD_T) out.y -= D.NOD * Math.sin(Math.PI * (1 - fx.dunkHitT / D.NOD_T) / 2);
+      if (glance && glance.w > 0) turnToward(out, fpEye, glance.at, glance.w);
+      return out;
+    }
+
+    function trackBall(out, p, b, fx) {
+      const F = CAMERA.FIRST_PERSON;
+      const H = F.HIGH_TRACK;
+      const high = clamp((b.y - H.FROM_Y) / (H.FULL_Y - H.FROM_Y), 0, 1);
+      const ahead = b.z > p.z + F.TRACK_MIN_Z;
+      const overhead = high > 0 && b.last === 'cpu' && b.z > p.z - H.BEHIND;
+      if (!ahead && !overhead) return;
+      let track = lerp(F.BALL_TRACK, F.DIVE.BALL_TRACK, fx.dive);
+      track = lerp(track, F.TWEENER.BALL_TRACK, fx.tweener);
+      if (fx.dunkHitT >= 0) track = F.DUNK.TRACK;
+      const w = lerp(track, H.WEIGHT, fx.dunkHitT >= 0 ? 0 : high);
+      out.x = lerp(out.x, b.x, w);
+      out.y = lerp(out.y, b.y, w);
+      // 真上より後ろの点を見ると振り向いてしまうので、注視点は目より少し前に留める
+      out.z = Math.max(lerp(out.z, b.z, w), fpEye.z + H.MIN_AHEAD);
+      // 相手の球が向かってくる間は、近づくほど打点まで目で追う（INCOMING_TRACK）。点どうしを
+      // 混ぜると遠くの注視点に引っ張られて視線がほとんど下がらないので、向きで寄せる
+      const I = F.INCOMING_TRACK;
+      if (ahead && b.last === 'cpu') {
+        const near = clamp((I.FROM_D - Math.hypot(b.x - p.x, b.z - p.z)) / (I.FROM_D - I.FULL_D), 0, 1);
+        if (near > 0) turnToward(out, fpEye, _ball.set(b.x, b.y, b.z), I.WEIGHT * near * near * (3 - 2 * near));
+      }
+    }
+
+    /**
+     * 注視点 out を、目 eye から見て target の方向へ w の割合だけ回す。点どうしを混ぜると
+     * 真横・真後ろを向くとき目のすぐ近くを通って視界が跳ねるので、向き（左右・上下の角度）と
+     * 距離で混ぜる。
+     */
+    function turnToward(out, eye, target, w) {
+      _dirA.subVectors(out, eye);
+      _dirB.subVectors(target, eye);
+      const yawA = Math.atan2(_dirA.x, _dirA.z);
+      const yawB = Math.atan2(_dirB.x, _dirB.z);
+      const pitchA = Math.atan2(_dirA.y, Math.hypot(_dirA.x, _dirA.z));
+      const pitchB = Math.atan2(_dirB.y, Math.hypot(_dirB.x, _dirB.z));
+      const dYaw = Math.atan2(Math.sin(yawB - yawA), Math.cos(yawB - yawA));
+      const yaw = yawA + dYaw * w;
+      const pitch = lerp(pitchA, pitchB, w);
+      const d = lerp(_dirA.length(), _dirB.length(), w);
+      out.set(
+        eye.x + Math.sin(yaw) * Math.cos(pitch) * d,
+        eye.y + Math.sin(pitch) * d,
+        eye.z + Math.cos(yaw) * Math.cos(pitch) * d,
+      );
+    }
+
+    // --- ポイントの間（決着の直後に相手を見る・球を受け取る） ---
+    let servePhaseT = -1;   // サーブ待ちになってからの秒数（サーブ待ちでなければ -1）
+    let serveFeed = false;  // このサーブ待ちで、後ろのボールボーイが球を投げ渡すか
+    let feedState = null;   // 投げ渡しの様子（ballPickup.update の戻り値）
+    let feedCaughtT = -1;   // 球が手に届いてからの秒数
+
+    /** 0→1（IN 秒）→そのまま（HOLD 秒）→0（OUT 秒）の重み。t は始まってからの秒数。 */
+    function rampWindow(t, IN, HOLD, OUT) {
+      if (t <= 0) return 0;
+      if (t < IN) return ease(t / IN);
+      if (t < IN + HOLD) return 1;
+      return 1 - ease(clamp((t - IN - HOLD) / OUT, 0, 1));
+    }
+
+    /**
+     * サーブ待ちの時計と、ボールボーイの投げ渡しを始めるかどうかを進める（生の state のときだけ）。
+     * 投げ渡すのは一人称視点での自分のファーストサーブの番だけ。トスを上げたら、または
+     * 一人称以外に切り替えたらそこで打ち切る（球はすぐサーバーの手に現れる）。
+     */
+    function tickServeWait(state, dt) {
+      if (state.phase !== 'serve') {
+        servePhaseT = -1;
+        serveFeed = false;
+        feedCaughtT = -1;
+        return;
+      }
+      if (servePhaseT < 0) {
+        servePhaseT = 0;
+        serveFeed = view === 'first' && state.servingPlayer() === 'you' && state.serveNumber === 1
+          && !state.practice;
+        feedCaughtT = -1;
+      } else {
+        servePhaseT += dt;
+      }
+      if (state.tossActive || view !== 'first') serveFeed = false;
+      if (feedState && feedState.caught) feedCaughtT = feedCaughtT < 0 ? 0 : feedCaughtT + dt;
+    }
+
+    /** ballPickup.update に渡す投げ渡しの指示（投げ渡していなければ null）。 */
+    function feedRequest() {
+      if (!serveFeed) return null;
+      const t = servePhaseT - OFFICIALS.BALLKID.FEED.START;
+      return t >= 0 ? { t, target: ballMesh.position } : null;
+    }
+
+    /**
+     * ボールボーイの投げ渡しを切り上げる（Space）。球はすぐサーバーの手に現れ、目も前へ戻る。
+     * @returns {boolean} 投げ渡しの最中だったか
+     */
+    function skipFeed() {
+      if (!serveFeed) return false;
+      serveFeed = false;
+      return true;
+    }
+
+    /** 投げ渡しを待っている・飛んでいる間は、サーバーの手の本物の球を隠す。 */
+    function feedHidesBall() {
+      return serveFeed && !(feedState && feedState.caught);
+    }
+
+    /**
+     * ポイントの間に一人称の目が見るもの（{at, w}。w＝首を回す割合。何もなければ null）。
+     * - ダブルスで決着の直後：感情表現（EMOTION）をしているペアの胸元
+     * - 自分のファーストサーブなら、続けて後ろのボールボーイと、投げ渡された球（BETWEEN.FEED）
+     */
+    function betweenPoints(state) {
+      const B = CAMERA.FIRST_PERSON.BETWEEN;
+      if (state.changeover || state.matchPointCut) return null;
+      if (state.phase === 'over') {
+        const mate = state.youMate;
+        if (!state.doubles || !mate || !mate.mood) return null;
+        const t = mate.mood.t - EMOTION.DELAY;
+        const out = EMOTION.SPAN - B.MOOD_IN;
+        fpGlance.set(mate.x, B.MOOD_Y, mate.z);
+        return { at: fpGlance, w: rampWindow(t, B.MOOD_IN, out - B.MOOD_IN, B.MOOD_IN) };
+      }
+      if (state.phase !== 'serve' || servePhaseT < 0 || state.tossActive || state.aiTossActive) return null;
+      const req = feedRequest();
+      if (req && feedState) {
+        const F = B.FEED;
+        const flying = req.t >= OFFICIALS.BALLKID.FEED.WIND && !feedState.caught;
+        fpGlance.copy(flying ? feedState.ball : feedState.kid);
+        if (flying) fpGlance.lerp(feedState.kid, 1 - F.BALL_W);
+        const w = feedState.caught ? 1 - ease(clamp(feedCaughtT / F.OUT, 0, 1)) : ease(clamp(req.t / F.IN, 0, 1));
+        if (feedState.caught) fpGlance.copy(ballMesh.position); // 受け取った球を見下ろしてから前へ
+        return { at: fpGlance, w };
+      }
+      return null;
+    }
+
+    function syncCamera(state, dt) {
+      if (view === 'first') {
+        const F = CAMERA.FIRST_PERSON;
+        const fx = firstPersonFx(state);
+        const glance = betweenPoints(state);
+        firstPersonFov(state, fx);
+        const eyeLerp = lerp(F.LERP, F.DIVE.LERP, fx.dive);
+        const lookLerp = Math.max(
+          lerp(F.LOOK_LERP, F.DIVE.LOOK_LERP, fx.dive),
+          lerp(F.LOOK_LERP, F.TWEENER.LOOK_LERP, fx.tweener),
+          fx.dunk > 0 ? F.DUNK.LOOK_LERP : 0,
+        );
+        // ツイーナー・ダンクの目は跳躍に合わせて一気に動くので、寄せずにその場へ置く
+        if (fx.tweener > 0 || fx.dunk > 0) camera.position.copy(firstPersonEye(state, fx));
+        else camera.position.lerp(firstPersonEye(state, fx), Math.min(1, dt * eyeLerp));
+        fpLook.lerp(firstPersonLook(state, fpTarget, fx, glance), Math.min(1, dt * lookLerp));
+        camera.lookAt(fpLook);
+        rollWithBody(fx);
+        camera.position.y += dunkShake(fx);
+        return;
+      }
+      setFov(CAMERA.FOV);
+      const player = state.you;
       const t = Math.min(1, dt * CAMERA.LERP);
       const follow = cameraFollowX(player.x);
       camera.position.x = lerp(camera.position.x, follow.pos, t);
@@ -136,16 +430,52 @@
      * 別のカット（リプレイ・マッチポイントの演出）から、いつもの画面へ瞬時に切り戻す
      * （lerp だと数フレームかけて振れながら戻り、その途中が見えてしまうため）。
      */
-    function snapCamera(player) {
+    function snapCamera(state) {
+      if (view === 'first') {
+        const fx = firstPersonFx(state);
+        const glance = betweenPoints(state);
+        firstPersonFov(state, fx);
+        camera.position.copy(firstPersonEye(state, fx));
+        fpLook.copy(firstPersonLook(state, fpTarget, fx, glance));
+        camera.lookAt(fpLook);
+        rollWithBody(fx);
+        return;
+      }
       setFov(CAMERA.FOV);
-      const follow = cameraFollowX(player.x);
+      const follow = cameraFollowX(state.you.x);
       camera.position.set(follow.pos, CAMERA.HEIGHT, -CAMERA.BACK);
       camera.lookAt(follow.look, CAMERA.LOOK_AT.y, CAMERA.LOOK_AT.z);
     }
 
-    function setFov(fov) {
-      if (camera.fov === fov) return;
+    /**
+     * その位置で鳴った音がカメラ（＝耳）からどう聞こえるか（audio.js#place に渡す）。
+     * pan＝左右（-1 左〜1 右）、behind＝背後の度合い（0 前〜1 真後ろ）。
+     * @param {{x:number, y:number, z:number}} at
+     */
+    const _ear = new THREE.Vector3();
+    function earOf(at) {
+      camera.updateMatrixWorld();
+      camera.worldToLocal(_ear.set(at.x, at.y, at.z)); // カメラの座標：+x＝右、-z＝前
+      const d = Math.hypot(_ear.x, _ear.z) || 1;
+      return { pan: clamp(_ear.x / d, -1, 1), behind: clamp(_ear.z / d, 0, 1) };
+    }
+
+    /**
+     * 視点を切り替える（'third'｜'first'）。次の sync() でいつもの画面へ瞬時に切り替わる
+     * （三人称の高い位置から目の高さへ lerp で降りてくる途中を見せない）。
+     */
+    function setView(name) {
+      if (view === name) return;
+      view = name;
+      viewChanged = true;
+    }
+
+    const BASE_NEAR = camera.near;
+    /** 画角と近クリップ面（一人称だけ遠ざける。それ以外のカメラは作ったときの値に戻す）。 */
+    function setFov(fov, near = BASE_NEAR) {
+      if (camera.fov === fov && camera.near === near) return;
       camera.fov = fov;
+      camera.near = near;
       camera.updateProjectionMatrix();
     }
 
@@ -322,6 +652,27 @@
       };
     }
 
+    // --- ネットの揺れ（game.netHit が変わったら、当たった点から網を揺らす） ---
+    let lastNetHit = null; // 最後に見た game.netHit（当たるたびに新しいオブジェクトになるので参照で比べる）
+    let netShake = null;   // { hit, recT }：揺らしている当たりと、当たった録画時刻
+
+    function watchNetHit(state) {
+      if (!state.netHit || state.netHit === lastNetHit) return;
+      lastNetHit = state.netHit;
+      netShake = { hit: state.netHit, recT: recClock };
+    }
+
+    /**
+     * 網を、録画の時計 clock の時点の形にする。shake はそのコマで最後に起きた当たり
+     * （録画のコマにも添えてある＝試合後のハイライトでも、その1点の当たりで揺れる）。
+     */
+    function poseNet(shake, clock) {
+      scene3d.shakeNet(net, shake && shake.hit, shake ? clock - shake.recT : 0);
+    }
+
+    // --- 決まった後の球（転がる・ボールボーイが拾う。game.netBallRest・looseBalls どおり。ballkid.js） ---
+    const ballPickup = scene3d.createBallPickup(officials.userData, venue);
+
     // --- クレーのボールマーク（game.lastBounce が変わったら跡を1つ足す） ---
     let lastBounceSeen = null;
     let lastMark = null;     // 最後に残した跡 { bounce, shape }（リプレイの最後で映すかの判定に使う）
@@ -406,7 +757,7 @@
         // lift（スマッシュで跳ぶ高さ）は当たるまで毎フレーム変わりうるので、コマごとに録る
         leap: p.leap ? {
           t: p.leap.t, kind: p.leap.kind, span: p.leap.span, rise: p.leap.rise, reach: p.leap.reach,
-          lift: p.leap.lift,
+          lift: p.leap.lift, dunk: p.leap.dunk, t0: p.leap.t0, v0: p.leap.v0,
         } : null,
         dash: p.dash ? { x: p.dash.x, z: p.dash.z, t: p.dash.t } : null,
         // 飛びつきボレーの、打つ前の飛び込み（飛ぶ先の足元・打点・向き）
@@ -436,6 +787,7 @@
         cpuMate: snapshotPlayer(state.cpuMate),
         doubles: state.doubles,
         stages: serveStages(state),
+        netShake,
       });
       while (history.length > 1 && recClock - history[0].t > REPLAY.WINDOW_SEC) history.shift();
     }
@@ -484,6 +836,30 @@
     }
 
     /**
+     * そのポイントのリプレイをどこから再生するか（録画時刻）。内容で長さを変える（REPLAY.SHOTS 参照）。
+     * 打った瞬間は、球の「打たれてからの時間」(ball.age) が前のコマより戻ったコマで見分ける
+     * （サーブもラリーの1打も age を0に戻す。トスの間は球が生きていないので age は進まない）。
+     * segment の先頭はサーブの構えなので、最初に見つかる1打は必ずサーブ。
+     * @param {Array<object>} segment 決着したサーブの構えから決着までのコマ
+     */
+    function replayStart(segment) {
+      const endT = segment[segment.length - 1].t;
+      const hits = [];
+      for (let i = 1; i < segment.length; i++) {
+        if (segment[i].ball.age < segment[i - 1].ball.age) hits.push(i);
+      }
+      let startT = endT - REPLAY.MIN_PLAY_SEC;
+      if (hits.length) {
+        const last = hits[hits.length - 1];
+        // 決め球が届く前の球が一度も弾んでいない＝ボレー・スマッシュ（サーブそのものは除く）
+        const atNet = hits.length > 1 && segment[last - 1].ball.bounces === 0;
+        const first = Math.max(0, hits.length - (atNet ? REPLAY.NET_SHOTS : REPLAY.SHOTS));
+        startT = segment[hits[first]].t - (first === 0 ? REPLAY.SERVE_LEAD_SEC : REPLAY.LEAD_SEC);
+      }
+      return clamp(startT, endT - REPLAY.MAX_PLAY_SEC, endT - REPLAY.MIN_PLAY_SEC);
+    }
+
+    /**
      * endT（録画時刻）までの、決着したサーブの構えから後のコマを切り出す（足りなければ null）。
      */
     function cutReel(endT) {
@@ -506,7 +882,7 @@
       // 座標）まで含める。ここを history.slice() のまま先頭から MAX_PLAY_SEC ぶんだけ
       // 再生していたときは、肝心の決着の瞬間が再生範囲の外に切り落とされ、
       // リプレイがボールの決着より手前で止まって見えていた。
-      const startT = recorded[recorded.length - 1].t - REPLAY.MAX_PLAY_SEC;
+      const startT = replayStart(segment);
       let cut = segment.filter((f) => f.t >= startT);
       if (cut.length < 2) cut = segment.slice(-2);
       return cut.length < 2 ? null : cut; // このサーブのコマが録れていない
@@ -639,6 +1015,7 @@
       // 足りず（history.length<2）、そのポイントのリプレイだけ出せなくなってしまう。
       recordFrame(state, dt);
       watchLineCall(state);
+      watchNetHit(state);
       watchBallMarks(state);
       if (pendingReplay) {
         pendingReplay.wait -= dt;
@@ -659,10 +1036,13 @@
         // 通常カメラへ lerp で戻る途中に映り込み、「戻りながら次が始まって見える」
         // 落ち着かない切り替わりになってしまう。
         if (replayClock <= playEnd + replayHold) {
+          scene3d.setOwnView(you, false); // 一人称でもリプレイは外から映すので体を戻す
           const frame = frameAt(Math.min(replayClock, playEnd));
           applyFrame(frame, dt, frame.stages);
           // 静止している間（HOLD_SEC）も線審の時計だけは進める＝決着の瞬間のコールが見える
           poseLineJudges(reel[0].t + replayClock);
+          poseNet(frame.netShake, reel[0].t + replayClock);
+          ballPickup.update(state, dt, true);
           scene3d.updateTrail(trail, NO_TRAIL); // 再生そのものが「振り返り」なので軌跡は隠す
           scene3d.placeSmashHint(smashHint, null);
           scene3d.placeSwingGuide(swingGuide, null, state.you);
@@ -682,7 +1062,7 @@
         highlight = null;
         replaying = false; // 再生し終わったら通常表示へ戻る
         // 横視点で静止していた状態から通常カメラへは lerp させず瞬時に切り替える
-        snapCamera(state.you);
+        snapCamera(state);
       }
 
       // 雨天中断でシートが掛かっている間は、選手はコートを離れている（球も片付けてある）。
@@ -694,8 +1074,15 @@
         youMate.visible = cpuMate.visible = shadows.youMate.visible = shadows.cpuMate.visible = false;
         Object.keys(nightShadows).forEach((key) => nightShadows[key].forEach((m) => { m.visible = false; }));
       }
-      ballMesh.visible = shadows.ball.visible = !away;
+      tickServeWait(state, dt);
+      feedState = ballPickup.update(state, dt, false, feedRequest());
+      // 決まった後の球は、本物の球の代わりに ballkid.js の見た目だけの球を見せる（ネットに掛かって
+      // 拾われるのを待つ球、片付け前の球へ動きを引き継いだ球 ball.parked）。サーバーへ投げ渡して
+      // いる間も、手に持つ本物の球を隠す（投げた球が届いたら入れ替わる）
+      ballMesh.visible = shadows.ball.visible = !away && !ballPickup.active(state) && !state.ball.parked
+        && !feedHidesBall();
       poseLineJudges(recClock);
+      poseNet(netShake, recClock);
       // 軌跡はラリーの決着がついた後（ポイント間の 'serve' 待ち・'over'）だけ見せる。
       // ラリー中に出しっぱなしだと本来の目的（アウトの結果を振り返る）を超えて
       // 「次にどこへ来るか」の手がかりになってしまうため。観客席や勝者を映す演出のカットでも
@@ -709,17 +1096,25 @@
       // 練習モードの移動のレッスンの目印（それ以外は出さない）
       scene3d.placePracticeTarget(practiceTarget, state.practice && state.practice.target);
 
+      // 一人称の間は、自分の体（前腕・手・ラケット以外）を隠す（目の位置から見ると頭の内側や
+      // 首・胴が画面に入る）。外から映すカット（マッチポイントの演出・締めのカット）では戻す。
+      const cutCamera = !!(cut || (finale && finale.cut));
+      scene3d.setOwnView(you, view === 'first' && !cutCamera);
+      // ツイーナーで背を向けたら、股の下から覗く絵になるよう脚と腰だけ映す
+      if (view === 'first' && !cutCamera
+        && scene3d.tweenerFlip(state.you) >= CAMERA.FIRST_PERSON.TWEENER.LEGS_FROM) scene3d.showOwnLegs(you);
       if (cut) {
         placeMatchPointCamera(cut);
         cutShown = true;
       } else if (finale && finale.cut) {
         placeFinaleCamera(finale, state);
         cutShown = true;
-      } else if (cutShown) {
+      } else if (cutShown || viewChanged) {
         cutShown = false;
-        snapCamera(state.you);
+        viewChanged = false;
+        snapCamera(state);
       } else {
-        syncCamera(state.you, dt);
+        syncCamera(state, dt);
       }
     }
 
@@ -734,9 +1129,10 @@
     }
 
     return {
-      sync, render: stage.render, scene, camera, setSurface, startReplay, skipReplay, isReplaying,
+      sync, render: stage.render, scene, camera, setSurface, startReplay, skipReplay, isReplaying, skipFeed,
+      setScoreboard: scoreboards.set,
       isCheckingMark, captureClip, pruneClips, resetClips, playHighlights, highlightInfo,
-      setSession, rainLevel: () => weather.rainLevel(),
+      setSession, setView, earOf, rainLevel: () => weather.rainLevel(),
     };
   };
 })(window.RallyOne = window.RallyOne || {});

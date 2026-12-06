@@ -54,6 +54,35 @@
   const SILENCE = 0.0001;
 
   /**
+   * 次に鳴らす音がどこで鳴ったか（AUDIO.SPATIAL）。{pan:-1〜1（左〜右）, behind:0〜1（前〜真後ろ）}。
+   * main.js が鳴らす直前に place() で入れ、鳴らし終えたら null に戻す（null＝真ん中で鳴らす）。
+   */
+  let placing = null;
+  function place(at) {
+    placing = at;
+  }
+
+  /**
+   * 音のつなぎ先。定位が入っていれば、背後の音をこもらせるローパスと左右の振りを通してから
+   * スピーカーへ（1発ぶんの音の層はすべて同じつなぎ先を共有する）。
+   */
+  function out(ac) {
+    if (!placing) return ac.destination;
+    const S = AUDIO.SPATIAL;
+    const lowpass = ac.createBiquadFilter();
+    lowpass.type = 'lowpass';
+    lowpass.frequency.value = lerp(S.OPEN_HZ, S.BEHIND_LOWPASS_HZ, clamp(placing.behind, 0, 1));
+    if (ac.createStereoPanner) {
+      const panner = ac.createStereoPanner();
+      panner.pan.value = clamp(placing.pan, -1, 1) * S.PAN_MAX;
+      lowpass.connect(panner).connect(ac.destination);
+    } else {
+      lowpass.connect(ac.destination);
+    }
+    return lowpass;
+  }
+
+  /**
    * 立ち上がり(AUDIO.ATTACK)だけ持たせて指数的に減衰するエンベロープ。
    * ATTACK が 0 だと頭にプツッというデジタルなクリックが乗る。
    */
@@ -95,7 +124,7 @@
   /**
    * 胴鳴り（ボディ層）。当たった瞬間の高さから DROP 倍まで一気に落ちることで、
    * 一定の音程の「ピー」ではなく打撃音の「コッ」に聞こえる。
-   * @param {{vol:number, hz:number, drop:number, dur:number, wave?:string}} o
+   * @param {{vol:number, hz:number, drop:number, dur:number, wave?:string, dest?:AudioNode}} o
    */
   function bodyVoice(ac, o) {
     const vol = jVol(o.vol);
@@ -107,7 +136,7 @@
     const t0 = ac.currentTime;
     osc.frequency.setValueAtTime(hz, t0);
     osc.frequency.exponentialRampToValueAtTime(Math.max(20, hz * o.drop), t0 + dur);
-    osc.connect(envelope(ac, vol, dur)).connect(ac.destination);
+    osc.connect(envelope(ac, vol, dur)).connect(o.dest || ac.destination);
     osc.start(t0);
     osc.stop(t0 + dur);
   }
@@ -125,17 +154,20 @@
     const gain = mod.gain === undefined ? 1 : mod.gain;
     const dur = mod.dur === undefined ? 1 : mod.dur;
     try {
+      const dest = out(ac);
       noiseVoice(ac, {
         vol: voice.NOISE_VOL * gain,
         hz: voice.NOISE_HZ * pitch,
         q: voice.NOISE_Q,
         dur: voice.NOISE_DUR * dur,
+        dest,
       });
       bodyVoice(ac, {
         vol: voice.BODY_VOL * gain,
         hz: voice.BODY_HZ * pitch,
         drop: voice.BODY_DROP,
         dur: voice.BODY_DUR * dur,
+        dest,
       });
       if (voice.BRUSH_VOL) {
         noiseVoice(ac, {
@@ -144,6 +176,7 @@
           hz: voice.BRUSH_HZ,
           q: 0.7,
           dur: voice.BRUSH_DUR * dur,
+          dest,
         });
       }
     } catch (e) {
@@ -819,6 +852,123 @@
     return S[spin] || S.flat;
   }
 
+  /* ------------------------------------------------------------ 掛け声・足音 */
+
+  /**
+   * 打つときの掛け声（AUDIO.GRUNT）。のこぎり波を「ア」のフォルマントに通し、語尾へ向けて
+   * 音程と音量を落とす。息のノイズを重ねて、声というより吐く息に聞こえるようにする。
+   * @param {'you'|'cpu'} team
+   * @param {number} power 0〜1（強いほど少し大きく長い）
+   */
+  function grunt(team, power) {
+    const ac = context();
+    if (!ac) return;
+    const G = AUDIO.GRUNT;
+    const T = G.TEAM[team] || G.TEAM.you;
+    try {
+      const t0 = ac.currentTime;
+      const dur = jDur(G.DUR) * (0.85 + 0.3 * power);
+      const vol = jVol(G.VOL) * T.VOL * (0.8 + 0.4 * power);
+      const pitch = jHz(G.PITCH_HZ) * T.PITCH;
+      const src = ac.createOscillator();
+      src.type = 'sawtooth';
+      src.frequency.setValueAtTime(pitch, t0);
+      src.frequency.exponentialRampToValueAtTime(pitch * G.PITCH_END, t0 + dur);
+      const amp = ac.createGain();
+      amp.gain.setValueAtTime(SILENCE, t0);
+      amp.gain.linearRampToValueAtTime(vol, t0 + G.ATTACK);
+      // 指数で落とすと出た直後に萎んで「プチッ」としか聞こえないので、保ってから下ろす
+      amp.gain.setValueAtTime(vol, t0 + dur * G.HOLD);
+      amp.gain.linearRampToValueAtTime(SILENCE, t0 + dur);
+      const dest = out(ac); // 打った選手の位置（＝打った瞬間の球の位置）から聞こえる
+      amp.connect(dest);
+      G.FORMANTS.forEach(([hz, g]) => {
+        const bp = ac.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = hz * T.PITCH;
+        bp.Q.value = G.FORMANT_Q;
+        const level = ac.createGain();
+        level.gain.value = g;
+        src.connect(bp).connect(level).connect(amp);
+      });
+      src.start(t0);
+      src.stop(t0 + dur + 0.02);
+      noiseVoice(ac, {
+        type: 'bandpass', vol: G.BREATH_VOL * T.VOL, hz: G.BREATH_HZ, q: 0.8, dur, dest,
+      });
+    } catch (e) {
+      /* 音が出ないだけなのでゲームは続行 */
+    }
+  }
+
+  /** 強打・スマッシュならときどき掛け声を出す（AUDIO.GRUNT.CHANCE）。 */
+  function maybeGrunt(team, stroke, charge) {
+    const G = AUDIO.GRUNT;
+    const smash = stroke === 'smash' || stroke === 'jackknife';
+    if (!smash && charge < G.CHARGE_MIN) return;
+    if (Math.random() < (smash ? G.SMASH_CHANCE : G.CHANCE)) grunt(team, smash ? 1 : charge);
+  }
+
+  /** 足音の音量（相手側は遠いので小さく、速く走るほど大きく）。 */
+  function feetVol(team, speed) {
+    const F = AUDIO.FEET;
+    return (F.TEAM_VOL[team] || F.TEAM_VOL.you) * lerp(F.SPEED_VOL[0], F.SPEED_VOL[1], clamp(speed, 0, 1));
+  }
+
+  /**
+   * 1歩の足音（AUDIO.FEET.STEP のいまのサーフェス）。
+   * @param {number} speed 0〜1（PLAYER.SPEED に対する速さ）
+   */
+  function step(team, speed) {
+    const ac = context();
+    if (!ac) return;
+    const S = AUDIO.FEET.STEP[SURFACE.NAME] || AUDIO.FEET.STEP.hard;
+    const k = feetVol(team, speed);
+    try {
+      noiseVoice(ac, { ...S.NOISE, vol: S.NOISE.vol * k });
+      bodyVoice(ac, { ...S.BODY, vol: S.BODY.vol * k });
+    } catch (e) {
+      /* 音が出ないだけなのでゲームは続行 */
+    }
+  }
+
+  /* ------------------------------------------------------------ 主審のスコアコール */
+
+  let umpireTimer = null;
+  let umpireVoice; // undefined＝まだ選んでいない（声の一覧は非同期に揃うので、読むたびに選び直す）
+
+  /** AUDIO.UMPIRE.LANG の声、無ければ英語の声（無ければ null＝既定の声）。 */
+  function pickUmpireVoice(synth) {
+    const voices = synth.getVoices();
+    if (!voices.length) return null;
+    const lang = AUDIO.UMPIRE.LANG.toLowerCase();
+    const match = (v) => v.lang.toLowerCase().replace('_', '-');
+    return voices.find((v) => match(v) === lang)
+      || voices.find((v) => match(v).startsWith('en')) || null;
+  }
+
+  /**
+   * AUDIO.UMPIRE.DELAY 置いてから text を読み上げる。前のコールがまだ待っている・読んでいる
+   * なら打ち切る（次のポイントのコールと重ねない）。speechSynthesis が無い環境では何もしない。
+   */
+  function umpireSay(text) {
+    const synth = window.speechSynthesis;
+    if (!synth || !window.SpeechSynthesisUtterance || !text) return;
+    clearTimeout(umpireTimer);
+    umpireTimer = setTimeout(() => {
+      const U = AUDIO.UMPIRE;
+      synth.cancel();
+      if (!umpireVoice) umpireVoice = pickUmpireVoice(synth);
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = umpireVoice ? umpireVoice.lang : U.LANG;
+      if (umpireVoice) utter.voice = umpireVoice;
+      utter.rate = U.RATE;
+      utter.pitch = U.PITCH;
+      utter.volume = U.VOL;
+      synth.speak(utter);
+    }, AUDIO.UMPIRE.DELAY * 1000);
+  }
+
   const sfx = {
     /**
      * サーブ。フラット／スピン（キック）／スライスで音色そのものを変え、
@@ -826,7 +976,8 @@
      * @param {number} charge 溜め量 0〜1
      * @param {'flat'|'top'|'slice'} spin
      */
-    serve: (charge = 0, spin = 'flat') => {
+    serve: (charge = 0, spin = 'flat', team = 'you', effort = charge) => {
+      maybeGrunt(team, 'serve', effort);
       const I = AUDIO.IMPACT;
       const voice = spin === 'top' ? I.STROKE.serveTop
         : spin === 'slice' ? I.STROKE.serveSlice
@@ -846,6 +997,7 @@
      * @param {'flat'|'top'|'slice'|'drop'} spin
      */
     hit: (who, stroke, charge = 0, spin = 'flat') => {
+      maybeGrunt(who, stroke, charge);
       const I = AUDIO.IMPACT;
       const backhand = stroke.includes('backhand'); // 'backhand' と 'volley-backhand' の両方を拾う
       const pitch = (I.TEAM_PITCH[who] || 1)
@@ -880,6 +1032,7 @@
             hz: B.SKID_HZ,
             q: 0.7,
             dur: B.SKID_DUR,
+            dest: out(ac),
           });
         } catch (e) {
           /* 音が出ないだけなのでゲームは続行 */
@@ -906,6 +1059,10 @@
     ovation: (team) => tickOvation(team),
     /** ネットコードに当たる鈍い音（低く長め＝テープ/ガットの damped な振動）。 */
     netIn: () => layered(AUDIO.NET_IN),
+    /** 1歩の足音（game.js#tickFootsteps）。speed は 0〜1。 */
+    step: (team, speed) => step(team, speed),
+    /** 主審のスコアコール（英語の文。scoring.js#umpireCall）。一拍置いてから読み上げる。 */
+    umpire: (text) => umpireSay(text),
     /** 雨音の強さ（0〜1）。毎フレーム呼ぶ（main.js が scene/weather.js の雨の強さを渡す）。 */
     rain: (level) => rain(level),
     /** 選手がラケットを地面に叩きつけた（割れる音）。観客は「おぉ…」とどよめく。 */
@@ -927,5 +1084,5 @@
     matchPointEnd: () => settleRoar(),
   };
 
-  RallyOne.audio = { unlock, sfx };
+  RallyOne.audio = { unlock, sfx, place };
 })(window.RallyOne = window.RallyOne || {});

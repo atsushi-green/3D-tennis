@@ -6,27 +6,96 @@
   'use strict';
 
   const {
-    ATTRS, BOUNDS, CHANGEOVER, CHARGE, COURT, CPU, DOUBLES, DROP, EMOTION, FINALE, FX, HALF_L, HALF_W, HIGHLIGHT, LINE_CALL, MATCH_POINT,
-    NET, PHYSICS, PLAYER, PRACTICE, RAIN, RETURN, RULES, SERVE, SHOT, SMASH_HINT, SPECIAL, SPECIAL_MOVES, STAMINA, SWING,
-    TIMING, TIMING_AIM, TRAIL, VOLLEY, WIND, shotSkill,
+    ATTRS, SPIN_PREFS, SPECIAL_SIGNATURES, AUDIO, BOUNDS, CHANGEOVER, CHARGE, COURT, CPU, DOUBLES, DIP, DROP, EMOTION, FINALE, FOOTSTEP, FX, HALF_L, HALF_W,
+    HIGHLIGHT, LINE_CALL, MATCH_POINT,
+    NET, OFFICIALS, PHYSICS, PLAYER, PRACTICE, RAIN, RETURN, RULES, SERVE, SHOT, SMASH_HINT, SPECIAL, SPECIAL_MOVES, STAMINA, SWING,
+    SPECTATORS, SPIN, STANDS, TIMING, TIMING_AIM, TRAIL, VOLLEY, WIND, shotSkill,
   } = RallyOne.config;
   const {
     approach2D, clamp, lerp, mpsToKmh, rand, signOr,
   } = RallyOne.math;
   const {
-    hitsNet, integrate, predictLanding, predictWindow, reflectBounce, setWetness, solveShot, spinGravity,
+    hitsNet, integrate, netCrossing, predictLanding, predictWindow, reflectBounce, setWetness, solveShot, spinGravity,
   } = RallyOne.physics;
   const {
     chasePosition, homePosition, netRushPosition, cpuShot, cpuVolleyShot, cpuSmashShot,
-    isResponder, coverPosition, reactReach, aiSpin,
+    isResponder, coverPosition, reactReach, aiSpin, aiCanReturnNow,
     pairResponder, poachRun, frontPosition, backPosition,
     doublesRallyShot, doublesVolleyShot, doublesSmashShot,
   } = RallyOne.ai;
-  const { Match, pointStakes, changeoverAfter } = RallyOne.scoring;
+  const { Match, pointStakes, changeoverAfter, umpireCall } = RallyOne.scoring;
 
   const { BALL_R, STEP } = PHYSICS;
 
   const opponent = (who) => (who === 'you' ? 'cpu' : 'you');
+
+  /**
+   * スタンドの壁の内側の面（|x|・|z|。壁は点対称なのでゲームの座標でも会場の座標でも同じ）。
+   * ラリー中の球はここに届いたら決まり（stepBall()）、片付け前の球はここで跳ね返る。
+   */
+  function standWalls() {
+    const face = (axis) => Math.min(...STANDS.WALLS.filter((w) => w.axis === axis)
+      .map((w) => Math.abs(w.fixed) - STANDS.THICKNESS / 2));
+    return { x: face('z'), z: face('x') };
+  }
+
+  /**
+   * 壁の内側の面から外へ d(m) の所の、スタンドの床の高さ（壁の上面、その奥は観客席の段。
+   * 観客の座る位置は scene/crowd.js と同じ STANDS・SPECTATORS から決まる）。
+   */
+  function standFloor(d) {
+    if (d <= STANDS.THICKNESS) return STANDS.HEIGHT;
+    const row = clamp(Math.round((d - STANDS.THICKNESS) / SPECTATORS.ROW_GAP - 1), 0, SPECTATORS.ROWS - 1);
+    return STANDS.HEIGHT + SPECTATORS.ROW_RISE * row;
+  }
+
+  /** 観客席のいちばん後ろ（壁の内側の面からの距離）。客席へ飛び込んだ球はここで跳ね返される。 */
+  const STAND_DEPTH = STANDS.THICKNESS + SPECTATORS.ROW_GAP * (SPECTATORS.ROWS + 0.5);
+
+  /** 選手が動き回る範囲（PLAYER.X_LIMIT・ベースラインの後ろ Z_FAR_MARGIN まで）の中か。 */
+  function inPlayArea(p) {
+    return Math.abs(p.x) < PLAYER.X_LIMIT && Math.abs(p.z) < HALF_L + PLAYER.Z_FAR_MARGIN;
+  }
+
+  /**
+   * ボールボーイの道のり。持ち場 home から、球ごとの立ち位置へ順に走って行ってはかがんで拾い、
+   * 最後に持ち場へ戻る。stops は [{ball:{x,z}, stand:{x,z}}]（会場の座標）。
+   * segments は時刻順の区間 —— {kind:'run', from, to, t0, t1} と {kind:'pick', stand, ball, t0, t1}
+   * （かがむ DOWN・拾う HOLD・起き上がる UP）。picks[i] は i 番目の球を手に取る時刻、end は
+   * 持ち場へ戻りきる時刻（秒。走り出しの delay を含む）。
+   */
+  function planRoute(home, stops, delay, speed) {
+    const P = OFFICIALS.BALLKID.PICKUP;
+    const segments = [];
+    const picks = [];
+    let t = delay;
+    let at = { x: home.x, z: home.z };
+    const runTo = (to) => {
+      const t1 = t + Math.hypot(to.x - at.x, to.z - at.z) / speed;
+      segments.push({ kind: 'run', from: at, to, t0: t, t1 });
+      t = t1;
+      at = to;
+    };
+    stops.forEach(({ ball, stand }) => {
+      runTo(stand);
+      const t1 = t + P.DOWN + P.HOLD + P.UP;
+      segments.push({ kind: 'pick', stand, ball, t0: t, t1 });
+      picks.push(t + P.DOWN + P.HOLD / 2);
+      t = t1;
+    });
+    runTo({ x: home.x, z: home.z });
+    return { segments, picks, end: t, speed };
+  }
+
+  /** 球 ball を拾うとき、from の側から近づいて REACH だけ手前に立つ位置。 */
+  function standBeside(ball, from) {
+    const P = OFFICIALS.BALLKID.PICKUP;
+    const dx = from.x - ball.x;
+    const dz = from.z - ball.z;
+    const d = Math.hypot(dx, dz);
+    if (d <= P.REACH) return { x: from.x, z: from.z };
+    return { x: ball.x + (dx / d) * P.REACH, z: ball.z + (dz / d) * P.REACH };
+  }
 
   /**
    * サーブが狙う対角の符号（targetSign）と、打ち込む方向（dir、+1＝you→cpu向き）。
@@ -148,6 +217,28 @@
   }
 
   /**
+   * 球種の角度（SPIN.GROUND.ANGLE）。トップスピンで横へ大きく狙うほど、着地を浅く
+   * （サービスライン付近へ）寄せたショートクロスにする。横の狙いはそのままで前後だけ短くなる
+   * ので、角度が鋭くなる。距離が縮むぶん飛翔時間も縮めて（tMult）球威を保つ。ネットの余裕も
+   * 浅いほど ANGLE.CLEARANCE_ADD へ寄せる（hit() が short を見て決める）。
+   * 浅くならない球種・横へ狙っていない1打はそのまま（short=0, tMult=1）。
+   * @param {{x:number, y:number, z:number}} target
+   * @param {'flat'|'top'|'slice'} spin
+   * @returns {{target:{x:number, y:number, z:number}, tMult:number, short:number}}
+   */
+  function spinAngle(target, spin) {
+    const A = SPIN.GROUND.ANGLE;
+    const short = A.SHORT[spin] * clamp((Math.abs(target.x) - A.FROM_X) / (A.FULL_X - A.FROM_X), 0, 1);
+    if (!(short > 0)) return { target, tMult: 1, short: 0 };
+    const z = Math.abs(target.z);
+    return {
+      target: { ...target, z: Math.sign(target.z) * lerp(z, Math.min(z, A.Z), short) },
+      tMult: lerp(1, A.T_MULT, short),
+      short,
+    };
+  }
+
+  /**
    * ボールが今の速度のまま直進した場合、プレイヤーの奥行き(z)まで届く瞬間の x 座標（仮想延長線）。
    * バウンドは vx/vz を同じ係数で減速させるだけで比（＝軌道の向き）は変えないので、
    * バウンドをまたいでもこの直線予測はそのまま成立する。まだボールが遠いうちに判定しても、
@@ -169,26 +260,6 @@
    */
   function aiVolleyZ(g, who) {
     return who === 'cpu' && !g.doubles && g.cpuNetRush ? CPU.NET_RUSH_VOLLEY_Z : PLAYER.VOLLEY_Z;
-  }
-
-  /**
-   * CPU/AI がその球を「今」返してよいか（ノーバウンドで手を出してよいか）。
-   * 原則は1バウンド待ってから返すが、ネット際（volleyZ 以内。aiVolleyZ()）にいるならボレー、
-   * 頭上へ上がってきた球（CPU.SMASH_MIN_Y 以上でコートの中）ならスマッシュで叩ける。
-   * 後者を許さないと、ai.js#smashApproach() が先回りさせた位置に立っていても
-   * 打点が高いまま素通りさせてしまい、結局バウンド後に打ち直すことになる。
-   * ただし頭上を越されて CPU.SMASH_RETREAT_MAX より下がらされたロブは叩かずにバウンドを待つ
-   * （ai.smashApproach() が先回りをあきらめた球を、追いかける途中で無理に叩かせない）。
-   * @param {number} volleyZ ノーバウンドで返してよい深さの限界（aiVolleyZ()）
-   */
-  function aiCanReturnNow(actor, ball, volleyZ) {
-    if (ball.bounces >= 1) return true;
-    // ボレーの側（ネットへ詰めている最中は自陣どこでもボレーできる＝NET_RUSH_VOLLEY_Z）
-    // にも掛ける。そうしないと、詰めていた CPU だけは何m下がらされても空中で叩けてしまう。
-    if (-actor.runFwd > CPU.SMASH_RETREAT_MAX) return false;
-    return Math.abs(actor.z) <= volleyZ
-      || (ball.y >= CPU.SMASH_MIN_Y && ball.vy <= CPU.SMASH_FALLING_VY
-        && Math.abs(actor.z) <= CPU.SMASH_Z_MAX);
   }
 
   /** ボールの仮想延長線が、ラケット側か逆側（体の反対側に手を伸ばす＝バックハンド）か */
@@ -225,6 +296,36 @@
     };
   }
 
+  /** 高さ h(m) まで跳ぶ体が、踏み切りから頂点まで（＝頂点から着地まで）にかかる秒数（実際の重力）。 */
+  function jumpAirT(h) {
+    return Math.sqrt(2 * Math.max(0, h) / PHYSICS.REAL_G);
+  }
+
+  /**
+   * 跳躍の時計（state.leap の span・rise）と、その中で体が飛ぶ放物線（t0・v0）。
+   * 体の高さは「時計で t0 秒の時に初速 v0 で踏み切り、あとは実際の重力だけ」で決まる
+   * （scene/player.js#leapBodyY。どの跳躍も同じ式）。頂点で当てる跳躍は、当たる時刻
+   * （apex）に頂点が来るよう、その air 秒前に踏み切る。
+   * @param {number} apex 時計が始まってから当たるまで(秒)。振りかぶりの最低限を取るぶん
+   *   air より長いことがある（そのぶん体は遅れて踏み切る）
+   * @param {number} air 踏み切りから頂点まで(秒)
+   * @param {number} tail 当たってから時計が終わるまでの最低限(秒)
+   */
+  function apexLeap(apex, air, tail) {
+    const span = apex + Math.max(air, tail);
+    return { span, rise: apex / span, t0: apex - air, v0: PHYSICS.REAL_G * air };
+  }
+
+  /**
+   * サーブで跳ぶ高さ(m。表示専用)。SWING.SERVE_JUMP_H は人間の打点（SERVE.CONTACT_Y）に
+   * 届く高さで、打点が低い（CPU/AI の AI_CONTACT_Y、離すのが遅れた1本）ほどその差だけ低く跳ぶ
+   * ＝同じ伸ばしきった腕で球に届く。
+   * @param {number} reach 打点の高さ(m)
+   */
+  function serveLift(reach) {
+    return Math.max(0, SWING.SERVE_JUMP_H + reach - SERVE.CONTACT_Y);
+  }
+
   /**
    * スマッシュで跳ぶ高さ(m。表示専用で、当たり判定には効かない)。打点の高さで決める：
    * 立ったまま腕を伸ばしてラケットが届く高さ（SWING.SMASH_STAND_Y）までは**跳ばずに**
@@ -246,7 +347,7 @@
    * サーブはさらに狙ったコース（センター／ボディ／ワイド／角度）も添える：エースで決まった
    * ときに「何が良かったのか」が球種だけでは伝わらないため（以前は一律「サービス」だった）。
    * @param {'forehand'|'backhand'|'smash'|'serve'|'volley-forehand'|'volley-backhand'} stroke
-   * @param {'flat'|'top'|'slice'|'drop'} spin
+   * @param {'flat'|'top'|'slice'|'drop'|'dip'} spin ディップ（shot.dip）は球そのものは 'top' だが、呼び名だけ 'dip' で引く
    * @param {boolean} [lob]
    * @param {string} [course] サーブのときだけ渡すコース名（serveCourse()）
    */
@@ -254,6 +355,7 @@
     top: 'スピンショット',
     slice: 'スライスショット',
     drop: 'ドロップショット',
+    dip: 'ディップ',
     flat: 'フラットショット',
   };
 
@@ -508,12 +610,14 @@
     //   ちょうど上がりばな＝この技の打点になる（ジャックナイフが最高点を見るのと逆）。
     // ・**溜めは見ない**。相手の球威を使ってコンパクトに合わせる打ち方なので、溜めが
     //   浅くても速い球になる（specialShot 参照）。
-    // ・ただし**ロブ（Shift）とドロップショット（C をほとんど溜めずに離す）では出さない**。
+    // ・ただし**ロブ（Shift）とドロップショット（C を短く押してすぐ離す）では出さない**。
     //   どちらも「叩かない」ことを選んだ1打で、溜めを見ない技がそこまで拾うと、
-    //   ベースラインでつなぎのロブ／ドロップを打つたびに強打へ化けてしまう。
+    //   ベースラインでつなぎのロブ／ドロップを打つたびに強打へ化けてしまう。ネット前の相手の
+    //   足元へ沈めるディップ（V を短く押してすぐ離す）も同じ理由で除く。
     rising: (g, c) => {
       if (c.serving || g.input.lob) return false;
-      if (c.spin === 'slice' && c.charge <= DROP.MAX_CHARGE) return false;
+      if (c.spin === 'slice' && c.hold <= DROP.MAX_HOLD) return false;
+      if (c.spin === 'top' && c.hold <= DIP.MAX_HOLD && g.dipTarget()) return false; // ディップも同じ
       const at = c.contact('rising');
       return risingContact(g.you, at)
         && !naturalStroke(g, 'you', at, g.you, c.charge).smash;
@@ -674,6 +778,9 @@
         bounces: 0, last: 'you', live: false,
         netFall: false, // ネットに掛かって決まった後、1バウンドするまで落ち続けている間（stepBall() 参照）
         netFallT: 0,
+        // 決まった後、球の動きを片付け前の球（this.looseBalls）へ引き継いだ印。表示側は本物の球を
+        // 隠す（同じ球が2つに見えないように）。次のサーブの構え（placeServeBall()）で戻す。
+        parked: false,
         impact: 0,      // 打った瞬間の演出（着弾フラッシュ・膨張）の残り時間
         impactPower: 0, // その打球の溜め量(0〜1)。演出の派手さに使う
         spin: 'flat',   // 'flat'|'top'|'slice'。飛翔中の実効重力とバウンドの弾み方に効く
@@ -695,6 +802,9 @@
         // MOTION の球種ごとの振り付け）を切り替えるためだけの表示用の値で、判定には一切使わない。
         spin: 'flat',
         charging: false, chargeTime: 0, swingCharge: 0, // 溜めキー押しっぱなしのテイクバック
+        // 溜めキーを押していた時間(秒)。chargeTime と違い、走っていても増える（上限なし）。
+        // ドロップ／ディップ（「短く押してすぐ離した」1打）の判定に使う。swingHold は離した瞬間の値。
+        holdTime: 0, swingHold: 0,
         // この1振りが実際にボールを捉えたか。update() が「振ったのに届かなかった」を
         // 見分けるために使う（hit() は成功した時点で swing を0にするので、残り時間だけでは
         // 空振りと区別できない。詳細は update() の missSwing() の呼び出し箇所を参照）。
@@ -740,6 +850,7 @@
         // 書き換えられる形で更新されるので、ここで参照を1度持っておけば以後ずっと最新を指す。
         // 既定（全項目3）ならすべて 1.0＝設定を触らない限り従来と完全に同じ挙動になる。
         attr: ATTRS.you,
+        spinPref: SPIN_PREFS.you, // 人間は押したキーで球種が決まるので使わない（形を AI と揃えるだけ）
         netDir: NET_DIR.you,
       };
       // chaseDist＝この球を追って走った距離、settleT＝目標地点に着いてから動かずに
@@ -756,7 +867,7 @@
         // dash＝縮地で跳ぶ前の位置（表示専用の残像。人間の you.dash と同じもの）、
         // diveVolley＝この1打は飛びつきボレーだ、という旗（swingAiAt が立て hit が下ろす）、
         // dive＝その打つ前の飛び込み（人間の you.dive と同じもの）。
-        // どれも Extreme でだけ立つ（SPECIAL.AI.MOVES_ALL）。
+        // どれも Extreme で、その技を持ち技にしている選手にだけ立つ（config.SPECIAL_SIGNATURES）。
         dash: null, diveVolley: false, dive: null,
         // 振りかぶりの深さ（表示専用。人間の chargeFrac / swingCharge と同じ意味）。AI には
         // 溜めのキーが無いので、チャンスボールを叩きにいく度合い（chanceAttack）を入れる：
@@ -767,6 +878,8 @@
         // この球を追い始めた位置（resetChase が入れる）
         chaseFromX: x, chaseFromZ: z,
         attr: ATTRS[who], netDir: NET_DIR[who],
+        // 選んだ選手の好む球種（config.SPIN_PREFS。attr と同じく参照を1度持てば最新を指す）
+        spinPref: SPIN_PREFS[who],
       });
       this.cpu = aiActor(0, CPU.HOME_Z, 'cpu');
       // ダブルス（this.doubles === true）のときだけ動く AI パートナー。シングルスでは未使用のまま。
@@ -866,7 +979,7 @@
        * ダブルスで、人間(you)がサーブ前に立つ位置。'net'（前）か 'back'（後ろ）。
        * 相方がサーバー／レシーバーの番にだけ効き（placeDoublesMate）、次のポイント以降も
        * 覚えておく（youMateFormation と同じ）。ポイントが始まれば人間は自由に走れるので、
-       * ラリー中の動きには関係しない。以前は人間の立ち位置も youMateFormation で決めていた
+       * ラリー中の動きには関係しない（ラリー中に指示しても、次のポイントの構えから効く）。以前は人間の立ち位置も youMateFormation で決めていた
        * ため、パートナーに「下がれ」と言うと、パートナーがサーブする番では人間まで
        * ベースラインに下げられていた。
        */
@@ -998,6 +1111,28 @@
        * （newPoint()）。
        */
       this.lineCall = null;
+      /**
+       * 直近のネットへの当たり（stepBall()）。当たった点 x・y と、当たる直前の z 方向の速度 vz
+       * （符号つき＝網を押した向き）。当たるたびに新しいオブジェクトに替わり、表示側はそれを
+       * 見てネットを揺らす（scene/net.js）。ネットインも含む。
+       */
+      this.netHit = null;
+      /**
+       * ネットに掛かって決まった球を、ボールボーイが拾いに行く段取り（planBallKid()）。球が床で
+       * 止まるたびに新しいオブジェクトに替わり、表示側はそれを見てボールボーイを動かす
+       * （scene/ballkid.js。left が段取りの残り秒数）。ballKidLeft は、コートの中へ出た
+       * ボールボーイ（ネット際の子、選手の範囲で止まった球を拾うコーナーの子）がみな持ち場へ
+       * 戻りきるまでの残り秒数で、0 になるまで次のポイント・セカンドサーブを待たせる（whenCourtClear()）。
+       */
+      this.netBallRest = null;
+      this.ballKidLeft = 0;
+      /**
+       * アウト・ツーバウンドなどで決まった後も転がり続ける、片付け前の球（releaseBall()）。
+       * 会場の座標（チェンジエンズで回る側）で持つ。止まったらコーナーのボールボーイが拾いに行き
+       * （plan・left は netBallRest と同じ形の段取りと残り秒数）、持ち場へ戻ったら消える。
+       */
+      this.looseBalls = [];
+      this.looseSeq = 0;
       /**
        * 直近のバウンド（bounce()）。接地点と、弾む直前の速度。コールが出たバウンドなら call に
        * その lineCall が入る。バウンドのたびに新しいオブジェクトに替わり、表示側はそれを見て
@@ -1179,21 +1314,25 @@
 
     /**
      * ダブルスで、サーブ前の自分（人間）の立ち位置を指示する。'net'＝前（ネット際）、
-     * 'back'＝後ろ（ベースライン付近）。サーブ待ちの間（phase==='serve'）だけ効き、
-     * その場で置き直す。自分がサーバー／レシーバーの番は動かさない。
-     * 選んだ位置は覚えておき、次に相方が担当する番でもそこに立つ（youFormation）。
+     * 'back'＝後ろ（ベースライン付近）。選んだ位置は覚えておき（youFormation）、相方が
+     * サーバー／レシーバーの番のサーブ前の構え（placeDoublesMate）に使う。
+     * サーブ待ちの間（phase==='serve'）なら、その場で置き直す。ラリー中やポイント間に
+     * 押した指示は、次のポイントの構えから効く（setYouMateFormation と同じ）。以前は
+     * サーブ待ちの間（CPU／パートナーのサーブだと構えてから打つまで2秒ほど）しか受け付けず、
+     * それ以外に押すと何の反応もなく捨てていたため「R/F が効かない」ように見えていた。
+     * 自分がサーバー／レシーバーの番のサーブ待ちでは、立つ位置がルールで決まっているので動かさない。
      * @param {'net'|'back'} formation
      */
     setYouFormation(formation) {
-      if (!this.doubles || this.phase !== 'serve') return;
-      const duty = this.serveDuty('you');
+      if (!this.doubles) return;
+      const duty = this.phase === 'serve' && this.serveDuty('you');
       if (duty) {
         this.flashCall('自分', `${duty}担当は立ち位置を変えられません`);
         return;
       }
       this.youFormation = formation;
-      this.placeBeforeServe('you');
-      this.flashCall('自分', formation === 'net' ? '前に立つ' : '後ろに立つ');
+      const where = formation === 'net' ? '前に立つ' : '後ろに立つ';
+      this.flashCall('自分', this.placeBeforeServe('you') ? where : `次のポイントから${where}`);
     }
 
     /**
@@ -1278,6 +1417,7 @@
         this.tossBall();
         this.you.charging = true;
         this.you.chargeTime = 0;
+        this.you.holdTime = 0;
         // サーブのスピン（V/C＝トップスピン／スライス）もトスを上げた瞬間に固定する。
         // グラウンドストロークと同じ理由で、当たる瞬間まで押し続けなくてよい。
         this.you.chargeSpin = spin;
@@ -1303,6 +1443,7 @@
         && (this.phase === 'serve' || this.phase === 'fault' || this.phase === 'over')) {
         this.you.charging = true;
         this.you.chargeTime = 0;
+        this.you.holdTime = 0;
         this.you.chargeSpin = spin;
         this.you.chargeStroke = null;
         return true;
@@ -1312,6 +1453,7 @@
       if ((myServe && this.tossActive) || this.phase === 'rally') {
         this.you.charging = true;
         this.you.chargeTime = 0;
+        this.you.holdTime = 0;
         if (this.phase === 'rally') {
           // フォア/バックはテイクバックを始めた瞬間、ボールの仮想延長線（今の速度のまま
           // 届いたときの左右関係）と自分の位置関係で決め、溜めている間は変えない。
@@ -1337,9 +1479,13 @@
       this.you.swingCharge = myServe
         ? this.serveTimingPower(this.you.chargeTime)
         : clamp(this.you.chargeTime / CHARGE.MAX_TIME, 0, 1);
+      this.you.swingHold = this.you.holdTime;
       // 離した瞬間に「必殺技が乗るか」を確定させる（＝この1振りにだけ乗る）。
       // specialAim() はラリー中「溜めている間」だけ候補を出すので、charging を
       // 落とすより先に聞くこと。回数を減らすのは実際に技が起きたとき（spendSpecial）。
+      // フォア/バックは離した瞬間の球との位置関係で決め直す（recommitStroke()）。技の条件
+      // （ジャックナイフ＝バック、バギーホイップ＝フォア）も決め直した向きで見る。
+      if (this.phase === 'rally') this.recommitStroke();
       const armed = this.specialAim();
       const move = (armed && armed.move) || null;
       this.armSpecial(move); // 技が出ないときは null で上書きする（前の1振りを持ち越さない）
@@ -1364,7 +1510,7 @@
         // 溜めている間に（球が届く少し前に）跳ばせているので、ここに来るのは
         // 「球がまだ遠いのに離した」ような場合だけの保険。
         const leap = this.leapKind(move, this.you.swingCharge);
-        this.startLeap(leap, 'you', leap && this.leapTiming(leap, this.youSmashLift(move) || 0));
+        this.startLeap(leap, 'you', leap && this.leapTiming(leap, this.youSmashLift(move) || 0, move === 'dunkSmash'));
       }
     }
 
@@ -1439,11 +1585,29 @@
     }
 
     /**
-     * いま振ったらフォアハンドとバックハンドのどちらになるか。溜め始めに固定した向き
-     * （chargeStroke）があればそれ、なければ今のボールとの位置関係で見積もる。
+     * 溜めている間のフォア/バック（chargeStroke）を、いまの球で決め直す。
+     * chargeStart() で固定した向きは、押した時点の球（相手が打つ前なら自分の打球が
+     * 遠ざかっている最中）で決めたもので、溜めながら走って球の反対側へ回り込んだり、
+     * 相手が逆側へ打ってきたりすると逆のまま振ってしまっていた（ユーザー報告：レシーブは
+     * serve() が打たれた瞬間に決め直すので起きない）。そこで相手が打った瞬間（hit()）と
+     * 離した瞬間（chargeRelease()）に決め直す。溜めている途中の毎フレームの判定し直しは
+     * しない（テイクバックの向きが細かく反転して見えるため）。
+     * 判定は serve() と同じ仮想延長線（classifyStroke）。predictContact() の打点は
+     * 「リーチの円に入った瞬間」で、斜めに来る球だと体の反対側になりうるので使わない。
+     */
+    recommitStroke() {
+      if (this.you.charging) this.you.chargeStroke = classifyStroke('you', this.ball, this.you);
+    }
+
+    /**
+     * いま振ったらフォアハンドとバックハンドのどちらになるか。ラリー中に溜めているなら、
+     * 離した瞬間に recommitStroke() が決め直すのと同じ今のボールとの位置関係（＝技の予告と
+     * 実際に出る技が食い違わない）。それ以外は溜め始めに固定した向き（chargeStroke）、
+     * なければ今のボールとの位置関係で見積もる。
      * @returns {'forehand'|'backhand'}
      */
     currentStroke() {
+      if (this.phase === 'rally' && this.you.charging) return classifyStroke('you', this.ball, this.you);
       return this.you.chargeStroke || classifyStroke('you', this.ball, this.you);
     }
 
@@ -1480,13 +1644,15 @@
     }
 
     /**
-     * いまの難易度で AI が使える技の一覧（＝回数を配る対象でもある）。
-     * Hard は守備範囲を広げない8種（SPECIAL.AI.MOVES）、Extreme は飛びつきボレー・縮地を
-     * 含む全10種（MOVES_ALL）。どちらを使うかは難易度プリセットの CPU.SPECIAL_ALL_MOVES。
+     * いまの難易度でその AI が使える技の一覧（＝回数を配る対象でもある。並び＝優先度）。
+     * Hard はみな同じ、守備範囲を広げない8種（SPECIAL.AI.MOVES）。Extreme は選んだ選手の
+     * 持ち技（config.SPECIAL_SIGNATURES。飛びつきボレー・縮地も入りうる）。どちらを使うかは
+     * 難易度プリセットの CPU.SPECIAL_SIGNATURE。
+     * @param {string} who cpu / cpuMate / youMate
      * @returns {string[]}
      */
-    aiMoves() {
-      return CPU.SPECIAL_ALL_MOVES ? SPECIAL.AI.MOVES_ALL : SPECIAL.AI.MOVES;
+    aiMoves(who) {
+      return CPU.SPECIAL_SIGNATURE ? SPECIAL_SIGNATURES[who] : SPECIAL.AI.MOVES;
     }
 
     /**
@@ -1512,7 +1678,7 @@
       }
       // 飛びつきボレー・縮地（Extreme のみ）は AI_SPECIAL_MATCH を持たない＝ここでは拾われない。
       // どちらも「当たる瞬間」より前に決まる技なので、それぞれ swingAiAt() / tryAiDash() が持つ。
-      const found = this.aiMoves().find((move) => !LEAP_MOVES.has(move) && AI_SPECIAL_MATCH[move]
+      const found = this.aiMoves(who).find((move) => !LEAP_MOVES.has(move) && AI_SPECIAL_MATCH[move]
         && this.usesLeft(move, who) > 0
         && AI_SPECIAL_MATCH[move](this, ctx));
       if (!found) return null;
@@ -1527,20 +1693,21 @@
      */
     pickAiServeSpecial(who) {
       if (!this.aiSpecialsOn()) return null;
-      if (this.aiMoves().indexOf('kickServe') === -1) return null;
+      if (this.aiMoves(who).indexOf('kickServe') === -1) return null;
       if (this.usesLeft('kickServe', who) <= 0) return null;
       return Math.random() < CPU.SPECIAL_CHANCE ? 'kickServe' : null;
     }
 
     /**
-     * AI が必殺技を使える状態か。難易度 Hard（CPU.SPECIALS）が前提で、既定ではさらに
+     * AI が必殺技を使える状態か。難易度 Hard（CPU.SPECIALS）が前提で、Hard ではさらに
      * 「人間が技を1つ以上選んでいること」も要る（スタート画面で何も選ばなければ
      * 従来とまったく同じゲーム、という約束を壊さないため。SPECIAL.AI 参照）。
+     * Extreme（CPU.SPECIAL_WITHOUT_PLAYER）は人間の装備に関係なく持ち技を使う。
      */
     aiSpecialsOn() {
       // 練習モードの CPU は球出し役なので、技は使わない（レッスンで技を装備していても）
       if (!CPU.SPECIALS || this.practice) return false;
-      return !SPECIAL.AI.REQUIRE_PLAYER_SPECIALS || this.specials.length > 0;
+      return !SPECIAL.AI.REQUIRE_PLAYER_SPECIALS || CPU.SPECIAL_WITHOUT_PLAYER || this.specials.length > 0;
     }
 
     /**
@@ -1573,6 +1740,8 @@
         serving: this.phase === 'serve' && this.servingPlayer() === 'you',
         // いまの溜め量(0〜1)。自動発動なので「どれくらい本気の1打か」を条件に使える技がある。
         charge: clamp(this.you.chargeTime / CHARGE.MAX_TIME, 0, 1),
+        // いま溜めキーを押している時間(秒)。ドロップ／ディップになる1打かを見るのに使う
+        hold: this.you.holdTime,
         // 押しているキーの球種（B=flat / V=top / C=slice。chargeStart() の瞬間に固定）。
         // 「その打ち方でしか成立しない技」の条件に使う。
         spin: this.you.chargeSpin,
@@ -1645,14 +1814,13 @@
      */
     refreshSpecials() {
       SPECIAL_MOVES.forEach((m) => { this.specialUses[m.key] = SPECIAL.USES_PER_GAME; });
-      const moves = this.aiMoves();
       ACTORS.forEach((who) => {
         if (who === 'you') return;
         const uses = this.actor(who).specialUses;
-        // 前の難易度で配った持ち分を残さない（Extreme→Hard と選び直したとき、
+        // 前の難易度・選手で配った持ち分を残さない（Extreme→Hard と選び直したとき、
         // Hard では使えないはずの技の回数が残ったままになるのを防ぐ）。
         Object.keys(uses).forEach((key) => { delete uses[key]; });
-        moves.forEach((move) => { uses[move] = CPU.SPECIAL_USES; });
+        this.aiMoves(who).forEach((move) => { uses[move] = CPU.SPECIAL_USES; });
       });
     }
 
@@ -1678,7 +1846,7 @@
     }
 
     /**
-     * AI の縮地（Extreme のみ。SPECIAL.AI.MOVES_ALL 参照）を、必要なら全員ぶん出す。
+     * AI の縮地（Extreme で、持ち技にしている選手のみ。config.SPECIAL_SIGNATURES 参照）を、必要なら全員ぶん出す。
      * 人間は「溜めを離した瞬間」に跳ぶ（chargeRelease → dashToBall）が、AI には溜めが
      * 無いので、飛んできた球がネットを越えた瞬間に1回だけ判断する（tryAiDash）。
      * **movePlayers() のいちばん
@@ -1687,9 +1855,9 @@
      * 実速度もスタミナ消費も跳ね上がった扱いになる。
      */
     tickAiDash() {
-      if (!this.aiSpecialsOn() || this.aiMoves().indexOf('shukuchi') === -1) return;
+      if (!this.aiSpecialsOn()) return;
       ACTORS.forEach((who) => {
-        if (who === 'you') return;
+        if (who === 'you' || this.aiMoves(who).indexOf('shukuchi') === -1) return;
         // シングルスでコートに立っているのは cpu だけ。相方（cpuMate / youMate）は状態としては
         // 居続けるので、ここで外さないと「見えない選手が縮地を使い、その回数まで減る」ことになる
         // （実測：1ゲーム3回のはずの縮地が7回出ていた原因）。
@@ -1776,7 +1944,7 @@
       // 動ける範囲（youBounds() の AI 版）。ネット側の限界と後ろの限界を netDir で鏡にする。
       const nearZ = dir * PLAYER.Z_NEAR;
       const farZ = dir * -(HALF_L + PLAYER.Z_FAR_MARGIN);
-      const spot = chasePosition(ball, side, actor, undefined, !this.serveInFlight);
+      const spot = chasePosition(ball, side, actor, undefined, !this.serveInFlight, aiVolleyZ(this, who));
       const x = clamp(spot.x, -PLAYER.X_LIMIT, PLAYER.X_LIMIT);
       const z = clamp(spot.z, Math.min(nearZ, farZ), Math.max(nearZ, farZ));
       const reach = PLAYER.CPU_REACH * actor.attr.reach;
@@ -1960,8 +2128,10 @@
         // 離しても chargeRelease() が素通りしていた。溜めだけを0に戻して、打てる場面に
         // 入ったところ（次のサーブ待ち）から改めて溜め直させる。
         this.you.chargeTime = 0;
+        this.you.holdTime = 0;
         return;
       }
+      this.you.holdTime += dt;
       if (myServe) {
         // サーブ中はトス中ずっと（item2 により）静止しているので、移動によるキャップは
         // 掛けない。タイミングのカーブ自体が「早すぎ／遅すぎ」を弱くするので、実経過
@@ -2164,7 +2334,7 @@
         const sets = this.match.setScores.map((s) => `${s.you}-${s.cpu}`).join(' ');
         const result = `${winner === 'you' ? 'あなたの勝ち' : 'CPU の勝ち'} ${sets}`;
         this.hooks.call('ゲームセット', `${result} ／ SPACE でスキップ`);
-      });
+      }, 'pause');
     }
 
     tickFinaleCut(dt) {
@@ -2509,18 +2679,31 @@
     }
 
     /**
-     * サーブを振り出して当たるのを待っている間、「あと SERVE_LEAP_RISE_T 秒で当たる」
-     * ところで跳び始める（表示専用）。跳躍の頂点がちょうど当たる瞬間に来るよう、上昇に
-     * かける時間を当たるまでの残り時間に合わせる。跳ぶ高さは打点の高さで決まる
-     * （reach。低い打点ほど低く、跳ばずに届く高さなら跳ばずに腕だけ振り上げる）。
+     * サーブを振り出して当たるのを待っている間に跳び始める（表示専用）。跳ぶ高さ（lift）は
+     * 打点の高さで決まり（serveLift()。跳ばずに届く高さなら跳ばずに腕だけ振り上げる）、
+     * 体は実際の重力（PHYSICS.REAL_G）で飛ぶ：
+     * - 当たるまでの残りが、その高さの頂点までの時間 √(2h/g) 以上あれば、ちょうど頂点で
+     *   当たるように踏み切る
+     * - 足りなければ（振り出してから当たるまで SERVE.SWING_T＝0.2秒しかないので、いつもの
+     *   高さではこちら）、すぐ踏み切って**上がっている途中で打つ**：当たる瞬間に打点の高さを
+     *   通るだけの初速で跳ぶので、打った後も少し上がってから落ちる（実際のサーブも頂点の
+     *   手前で当てる）。
+     * 時計（腕の振り上げ）は「あと SERVE_LEAP_RISE_T 秒」か頂点までの時間の長いほうで始める。
      */
     tickServeSwing() {
       const swing = this.serveSwing;
       if (!swing || this.actor(swing.who).leap) return;
       const until = swing.t;
-      if (until > PLAYER.SERVE_LEAP_RISE_T) return;
-      const span = until + PLAYER.SERVE_LEAP_FALL_T;
-      this.startLeap('serve', swing.who, { span, rise: until / span, reach: swing.y });
+      const lift = serveLift(swing.y);
+      const air = jumpAirT(lift);
+      if (until > Math.max(PLAYER.SERVE_LEAP_RISE_T, air)) return;
+      const t0 = Math.max(0, until - air);
+      const up = until - t0; // 踏み切りから当たるまで（≦ air）
+      const v0 = lift > 0 ? lift / up + PHYSICS.REAL_G * up / 2 : 0;
+      const span = Math.max(t0 + 2 * v0 / PHYSICS.REAL_G, until + PLAYER.SERVE_LEAP_TAIL);
+      this.startLeap('serve', swing.who, {
+        span, rise: until / span, reach: swing.y, lift, t0, v0,
+      });
     }
 
     /**
@@ -2548,6 +2731,7 @@
       const front = TEAM_OF[serverKey] === 'you' ? 0.4 : -0.4;
       const ball = this.ball;
       ball.netFall = false; // サーブの構えに入ったら、ネット後の落下は打ち切って手元へ戻す
+      ball.parked = false;  // 新しい球を手に持つ（前の球は looseBalls が片付ける）
       ball.x = ball.px = server.x;
       ball.z = ball.pz = server.z + front;
       ball.y = ball.py = SERVE.BALL_Y;
@@ -2607,15 +2791,16 @@
       const magnitude = who === 'you'
         ? this.serveAimMagnitude(targetSign)
         : this.cpuServeAimMagnitude(second);
-      const target = {
-        x: targetSign * magnitude,
-        y: BALL_R,
-        z: dir * (COURT.SERVICE - (who === 'you'
-          ? (kick ? SPECIAL.KICK.DEPTH : this.serveDepth())
-          : (second
-            ? rand(SERVE.SECOND_DEPTH_MIN, SERVE.SECOND_DEPTH_MAX)
-            : rand(SERVE.DEPTH_MIN, SERVE.DEPTH_AI_MAX)))),
-      };
+      // 深さ（サービスラインからどれだけ手前に落とすか）。CPU/AI の1本目は、能力値「サーブ」が
+      // 高いほどライン際だけを狙う（浅い狙いは山なりに持ち上げられて遅くなるため。
+      // SERVE.DEPTH_AI_MAX_STRONG 参照）。
+      const aiDepthMax = SERVE.DEPTH_AI_MAX * this.actor(who).attr.serveDepth;
+      const depth = who === 'you'
+        ? (kick ? SPECIAL.KICK.DEPTH : this.serveDepth())
+        : (second
+          ? rand(SERVE.SECOND_DEPTH_MIN, SERVE.SECOND_DEPTH_MAX)
+          : rand(SERVE.DEPTH_MIN, aiDepthMax));
+      const target = { x: targetSign * magnitude, y: BALL_R, z: dir * (COURT.SERVICE - depth) };
       // ゲージの線を超えて溜めた（chargeRelease() の抽選に当たった）1本は、狙いそのものを
       // サービスボックスの外へずらして外す。「フォールト」の判定は普段どおり着地で決まる
       // （bounce()→inServiceBox()）ので、ロング／サイドアウトがそのまま画面に出る。
@@ -2644,7 +2829,9 @@
       // 人はトスを上げた瞬間に固定したスピン（V/C。chargeStart() 参照）でスライスサーブ・
       // スピンサーブが打てる。CPU/AI も同じ SPIN 設定（実効重力・バウンドの弾み方）で
       // 一定確率でスピンサーブを混ぜる（aiSpin()。以前は常にフラット固定だった）。
-      const spin = kick ? 'top' : (who === 'you' ? this.you.chargeSpin : aiSpin(second));
+      const spin = kick ? 'top' : (who === 'you'
+        ? this.you.chargeSpin
+        : aiSpin(second, 0, false, 0, this.actor(who).spinPref.serve));
       // プレイヤーは「打つ」瞬間の溜め量で威力が変わる。CPU/AI（cpu・cpuMate・youMate）は
       // 溜め演出がない代わりに、難易度で決まる一定の威力（CPU.SERVE_T）で打つ。
       // どちらにも能力値「サーブ」の倍率が掛かる（attr.serve。小さいほど速い＝強い）。
@@ -2666,6 +2853,7 @@
       ball.spin = spin;
       ball.curve = 0;   // サーブは曲がらない（バギーホイップ専用の効果）
       ball.reactBonus = 0; // 前のツイーナーの「読みにくさ」も持ち越さない
+      ball.lob = false;
       ball.kick = kick; // 1バウンド目だけ大きく跳ね上げる目印（bounce() が読んで消す）
       ball.shotSpeed = Math.hypot(ball.vx, ball.vz); // ゆるいセカンドサーブも叩きにいける
       if (kick) this.spendSpecial('kickServe', undefined, who); // サーブは必ず「起きる」ので打った時点で消費
@@ -2709,7 +2897,10 @@
       const serveCharge = kick ? SPECIAL.IMPACT_POWER : (who === 'you' ? this.you.swingCharge : 0);
       ball.impact = FX.IMPACT_DURATION * lerp(1, FX.CHARGE_TIME_BOOST, serveCharge);
       ball.impactPower = serveCharge;
-      this.hooks.sound('serve', serveCharge, spin); // 球種で音色が変わる（audio.js#sfx.serve）
+      // 球種で音色が変わる（audio.js#sfx.serve）。最後の2つは掛け声用：打ったチームと力の入り具合
+      // （人間は溜め量、AI は溜めを持たないので1本目／2本目で決まった値）
+      const effort = who === 'you' ? serveCharge : AUDIO.GRUNT.AI_SERVE[this.serveNumber === 1 ? 0 : 1];
+      this.hooks.sound('serve', serveCharge, spin, TEAM_OF[who], effort);
       this.hooks.clearCall();
     }
 
@@ -2926,6 +3117,17 @@
       // 球速は同じもの）。狙いが技そのもので決まっているので打点タイミング（引っ張り／
       // 流し）は効かず、常に素直なタイミングとして扱う。AI は ←→ を持たないので
       // aim=0＝常にクロス側、溜めの代わりに SPECIAL.AI.CHARGE を渡す。
+      // CPU/AI のグラウンドストロークの球種は、狙いを決める前に引いておく。球種でわざと
+      // ミスする確率が変わる（SPIN.GROUND.RISK_MULT。フラットは荒れ、トップスピンは安定）ので、
+      // cpuShot() に渡す能力（skill.out）へ先に織り込む必要がある。
+      // 走らされた1打ほど守りのスライスを選びやすく、スライスなら苦しさが和らぐ
+      // （SPIN.GROUND.SLICE）。ロブに逃げる確率・狙いの浅さ・ミス率はすべてこの値で決まる。
+      const aiGroundSpin = who === 'you' ? null : aiSpin(false, attack, true, stretch, player.spinPref.stroke);
+      const groundStretch = aiGroundSpin === 'slice' ? stretch * SPIN.GROUND.SLICE.STRETCH_MULT : stretch;
+      const groundSkill = () => {
+        const skill = shotSkill(player.attr, baseStroke);
+        return { ...skill, out: skill.out * SPIN.GROUND.RISK_MULT[aiGroundSpin] };
+      };
       const shot = who === 'you'
         ? this.playerShot(stroke, special ? TIMING_AIM.NEUTRAL_WAIT_T : this.swingWaited(), false, special)
         : special
@@ -2944,9 +3146,9 @@
               // ダブルスで相手が雁行（前衛がネット際・後衛が深く）なら、後衛の配球は
               // 「前衛を避けてクロス、隙があればストレートをパッシング」に切り替える。
               : foes && foes.front
-                ? doublesRallyShot(foes.front, foes.back, aimDir, stretch, lobScale, arcScale,
-                  shotSkill(player.attr, baseStroke), attack)
-                : cpuShot(aimAt, aimDir, stretch, lobScale, arcScale, shotSkill(player.attr, baseStroke), attack);
+                ? doublesRallyShot(foes.front, foes.back, aimDir, groundStretch, lobScale, arcScale,
+                  groundSkill(), attack)
+                : cpuShot(aimAt, aimDir, groundStretch, lobScale, arcScale, groundSkill(), attack);
 
       // 必殺技はここで初めて回数を使う（空振りしただけでは減らない）。縮地はこの1打では
       // なく「跳んだ瞬間」に済ませてあるので、ここでは数えない。呼び名は技が決めた
@@ -2961,8 +3163,29 @@
       // ドロップショットだけは playerShot() が専用の spin('drop') を返す（弾道・バウンドとも
       // 通常のスライスとは別扱いにするため）。それ以外は上記のとおり。
       const spin = shot.spin || (stroke === 'forehand' || stroke === 'backhand'
-        ? (who === 'you' ? this.you.chargeSpin : aiSpin(false, attack))
+        ? (who === 'you' ? this.you.chargeSpin : aiGroundSpin)
         : 'flat');
+      // 球種ごとの性格づけ（SPIN.GROUND）が効くのは、通常のグラウンドストロークだけ。
+      // ロブ・ドロップ（shot.spin）・ディップ（shot.dip）・必殺技は、それぞれ専用の弾道で狙いが決まっている。
+      const shaped = !special && !shot.lob && !shot.spin && !shot.dip && (stroke === 'forehand' || stroke === 'backhand');
+      let flight = shot.flight * (shaped ? SPIN.GROUND.T_MULT[spin] : 1);
+      // トップスピンのショートクロス（spinAngle）。人間は playerShot() で済ませてある（ガイドの
+      // 着地点と一致させるため。浅くした度合いは shot.angle）。CPU/AI は横へ振る球のうち
+      // ANGLE_CHANCE の割合だけ。
+      let angle = shot.angle || 0;
+      if (shaped && who !== 'you' && !this.doubles && Math.random() < CPU.ANGLE_CHANCE) {
+        const angled = spinAngle(shot.target, spin);
+        shot.target = angled.target;
+        flight *= angled.tMult;
+        angle = angled.short;
+      }
+      const clearance = shaped
+        ? Math.max(SPIN.GROUND.CLEARANCE_MIN,
+          (shot.clearance === undefined ? PHYSICS.NET_CLEARANCE : shot.clearance)
+          + lerp(SPIN.GROUND.CLEARANCE_ADD[spin], SPIN.GROUND.ANGLE.CLEARANCE_ADD, angle))
+          // 低い打点を持ち上げられる球種（SPIN.GROUND.LOW_LIFT）
+          + Math.max(0, SHOT.SOLVE_MIN_Y - ball.y) * SPIN.GROUND.LOW_LIFT[spin]
+        : shot.clearance;
 
       // シングルスの cpu のネットへの詰め（moveSinglesCpu() 参照）。ダブルスは元々2人とも
       // ネット際が基本位置なのでボレーの機会が自然に生まれるが、シングルスの cpu は常に
@@ -2987,7 +3210,7 @@
       // shot.curve を返すのはバギーホイップだけ（飛翔中ずっと横に曲がる）。solveShot にも
       // 同じ値を渡して「曲がったうえで狙い通りに落ちる」初速を解かせる。
       const curve = shot.curve || 0;
-      Object.assign(ball, solveShot(from, shot.target, shot.flight, shot.clearance, spin, curve));
+      Object.assign(ball, solveShot(from, shot.target, flight, clearance, spin, curve));
       ball.spin = spin;
       ball.curve = curve;
       ball.shotSpeed = Math.hypot(ball.vx, ball.vz); // 相手が「ゆるい球か」を見るのに使う
@@ -2995,12 +3218,17 @@
       // だけ、相手の反応がこの秒数ぶん余計に遅れる（updateReactTimers）。他の1打では 0 に
       // 戻す＝前の1打を持ち越さない。
       ball.reactBonus = shot.reactBonus || 0;
+      // ロブかどうか。追う側が後ろ向きに下がる遅さ（backpedalMult）を、頭上を越されたときだけに絞るのに使う
+      ball.lob = !!shot.lob;
       // サーブの返球も含め、ここで打たれた球は以降このポイントの風(this.wind/windZ)に
       // さらされる（サーブ自体の飛翔だけは beginServe() が0にしているので無風のまま）。
       ball.wind = this.wind;
       ball.windZ = this.windZ;
       ball.last = TEAM_OF[who]; // スコア判定はチーム単位。誰が打ったかは player.stroke 側で個別に持つ
       ball.bounces = 0;
+      // 相手が打つ前から溜めていたなら、フォア/バックはこの球で決め直す（recommitStroke()。
+      // レシーブで serve() がしているのと同じ）
+      if (TEAM_OF[who] !== 'you') this.recommitStroke();
       ball.age = 0; // ここから相手の「反応に使える時間」を数え直す
       // 必殺技はフル溜め扱いの演出にする（溜めずに出しても「必殺技を打った」感が出る）。
       // 打った強さの演出（閃光・ボールの膨らみ・打球音・振り抜きの大きさ）。人間は溜め量、
@@ -3029,7 +3257,8 @@
       // スマッシュの跳ぶ高さはこの打点の高さで決まる（立って届く高さなら跳ばない）。
       if (who !== 'you') {
         const leap = stroke === 'smash' || stroke === 'jackknife' ? stroke : null;
-        this.startLeap(leap, who, leap && this.leapTiming(leap, smashLift(ball.y, special === 'dunkSmash')));
+        this.startLeap(leap, who, leap && this.leapTiming(leap, smashLift(ball.y, special === 'dunkSmash'),
+          special === 'dunkSmash'));
       }
       player.spin = spin; // 振っている間のフォーム（scene/player.js）に使う
       // 必殺技で決めたときは球種名ではなく技名を出す（「何で取ったか」がそのまま伝わる）。
@@ -3038,7 +3267,7 @@
       // 出てしまっていた。
       this.lastShotBy[TEAM_OF[who]] = special
         ? (player.specialLabel || SPECIAL_LABEL[special])
-        : shotLabel(stroke, spin, shot.lob);
+        : shotLabel(stroke, shot.dip ? 'dip' : spin, shot.lob);
       // 練習モードは、この1本が狙いどおりの打ち方だったかを決着のときに見る（practiceMiss()）
       if (this.practice && who === 'you') this.practice.shot = { stroke, spin, lob: !!shot.lob };
       // 音程はチーム単位（誰が打っても同じ）。音色は打ち方(stroke)とスピンで変わる。
@@ -3123,7 +3352,7 @@
       this.after(RAIN.RESUME_T, () => {
         if (resume) this.beginChangeover(resume);
         else this.newPoint();
-      });
+      }, 'pause');
     }
 
     tickRain(dt) {
@@ -3183,7 +3412,7 @@
         // 叩きつけた瞬間の音（振りかぶって振り下ろした時点）。ゲームの時計なので、リプレイの間は進まない
         if (kind === 'smash') {
           const S = EMOTION.SMASH;
-          this.after(EMOTION.DELAY + S.RAISE_T + S.SLAM_T, () => this.hooks.sound('racketSmash'));
+          this.after(EMOTION.DELAY + S.RAISE_T + S.SLAM_T, () => this.hooks.sound('racketSmash'), 'mood');
         }
       });
     }
@@ -3316,7 +3545,7 @@
      */
     previewStroke(contact, charge, special) {
       const at = contact || this.ball;
-      const base = this.you.chargeStroke || classifyStroke('you', this.ball, this.you);
+      const base = this.currentStroke();
       if (special === 'dunkSmash') return 'smash';
       if (special === 'divingVolley') return `volley-${base}`;
       if (special === 'tweener') return 'tweener';
@@ -3363,9 +3592,9 @@
         waited,
         stroke,
         // 打点タイミングでコースが変わるのはグラウンドストロークだけ。ロブ・ドロップ
-        // ショット・ボレー・スマッシュ・必殺技は、引きつけても早振りしても同じところへ飛ぶ。
+        // ショット・ディップ・ボレー・スマッシュ・必殺技は、引きつけても早振りしても同じところへ飛ぶ。
         timingMatters: !special && (stroke === 'forehand' || stroke === 'backhand')
-          && !shot.lob && shot.spin !== 'drop',
+          && !shot.lob && shot.spin !== 'drop' && !shot.dip,
         // 0 より大きければ「ライン際を狙っていて、この幅で散る＝外れることもある」
         risk: shot.risk || 0,
         x: shot.target.x,
@@ -3405,6 +3634,9 @@
       const lob = this.input.lob;
       const aim = this.input.moveX * INPUT_X_TO_WORLD;
       const charge = this.you.swingCharge;
+      // ドロップ／ディップは「短く押してすぐ離した」1打（DROP.MAX_HOLD 参照）。ガイドの
+      // プレビューは押している最中なので、いまの押している時間で見る。
+      const hold = preview ? this.you.holdTime : this.you.swingHold;
       const baseX = aim !== 0 ? aim * SHOT.AIM_X : -signOr(this.you.x, 1) * SHOT.DEFAULT_X;
 
       // 能力値の倍率。打ち方ごとに対応する項目（スマッシュ／ボレー／フォア／バック）が
@@ -3445,11 +3677,11 @@
         };
       }
 
-      // 弱いスライス（Cで溜めずに離す）はドロップショット。深さを溜めで選ぶ通常の
+      // 短く押してすぐ離したスライス（C）はドロップショット。深さを溜めで選ぶ通常の
       // グラウンドストロークとは別枠にして、狙いをネット際へ完全に移す。
       // スピンは chargeStart() の瞬間に固定した値をそのまま使う（hit() が ball.spin に
       // 入れるのと同じ値なので、弾道の計算と実際の飛翔がずれない）。
-      if (!lob && this.you.chargeSpin === 'slice' && charge <= DROP.MAX_CHARGE) {
+      if (!lob && this.you.chargeSpin === 'slice' && hold <= DROP.MAX_HOLD) {
         const dir = aim !== 0 ? Math.sign(aim) : -signOr(this.you.x, 1);
         // 相手が読み負けた1本だけ出足が遅れる（DROP.MISREAD_T 参照）。抽選は1球に1回で、
         // ダブルスでも読むのは相手の主力（cpu）の能力値で代表させる。プレビューでは引かない。
@@ -3466,6 +3698,27 @@
         };
       }
 
+      // 短く押してすぐ離したトップスピン（V）は、相手がネットに詰めているときだけディップ
+      // （足元へ沈める球）。狙いは相手の立ち位置が基準で、←→ はそこからずらすだけ。
+      // スピンは 'top' のまま（弾道もバウンドも普通のトップスピン）で、球種の性格づけ
+      // （SPIN.GROUND の T_MULT・余裕の増減）は hit() 側で掛けない（shot.dip）。
+      const dipFoe = !lob && this.you.chargeSpin === 'top' && hold <= DIP.MAX_HOLD
+        ? this.dipTarget() : null;
+      if (dipFoe) {
+        const short = spread(DIP.SHORT_MIN, DIP.SHORT_MAX);
+        const x = dipFoe.x + Math.sign(aim) * DIP.AIM_X + spread(-DIP.JITTER_X, DIP.JITTER_X);
+        return {
+          target: {
+            x: clamp(x, -DIP.EDGE_X, DIP.EDGE_X),
+            y: BALL_R,
+            z: clamp(Math.abs(dipFoe.z) - short, DIP.Z_MIN, DIP.Z_MAX),
+          },
+          flight: DIP.T * attr[stroke === 'backhand' ? 'backhand' : 'forehand'],
+          clearance: DIP.CLEARANCE,
+          dip: true,
+        };
+      }
+
       // ロブは威力ではなくタッチの球なので能力の倍率は掛けない（CPU/AI 側の cpuShot() と同じ扱い）。
       const strokeAttr = attr[stroke === 'backhand' ? 'backhand' : 'forehand'];
       // ロブは溜めで高い守りのロブ（溜めなし）〜低く速い攻めのロブ（フル溜め）を打ち分ける。
@@ -3473,28 +3726,56 @@
       // （頂点の高さ ∝ 重力×飛翔時間²）。トップスピンは速く、スライスはゆっくり落ちてくる。
       const lobFlight = lerp(SHOT.LOB_T, SHOT.LOB_ATTACK_T, charge)
         * Math.sqrt(spinGravity('flat') / spinGravity(this.you.chargeSpin));
-      const flight = lob ? lobFlight : lerp(SHOT.TAP_T, SHOT.CHARGE_T, charge) * strokeAttr;
       // 溜めるほど深く。速さと深さの両方が変わるので「強い球を打った」感が出る。
-      const depth = lerp(SHOT.TAP_Z, SHOT.CHARGE_Z, charge);
+      const chargedDepth = lerp(SHOT.TAP_Z, SHOT.CHARGE_Z, charge);
+      // スライスは溜めが浅くても深く滑る守りの球（SPIN.GROUND.SLICE.MIN_Z）。深くしたぶん
+      // 飛翔時間も延ばして（打点からの距離の比）、球速は溜め量どおり（遅いまま）にする＝時間を稼ぐ球。
+      const depth = Math.max(chargedDepth,
+        !lob && this.you.chargeSpin === 'slice' ? SPIN.GROUND.SLICE.MIN_Z : 0);
+      const fromNet = Math.abs(this.ball.z);
+      const flight = lob ? lobFlight
+        : lerp(SHOT.TAP_T, SHOT.CHARGE_T, charge) * strokeAttr * ((fromNet + depth) / (fromNet + chargedDepth));
 
       // 能力値「安定感」が高いほど、タイミングがずれてもコースが曲がりにくい（attr.timing）。
       const aimed = lob
         ? baseX
         : aimWithTiming(baseX, stroke, swingTiming(waited), attr.timing);
       // ライン際まで狙いを振ったぶんだけ、狙い自体が荒れる（やりすぎるとアウトになる）。
-      const risk = lob ? 0 : aimRisk(aimed, attr.timing);
+      // 球種でも荒れ方が変わる（SPIN.GROUND.RISK_MULT。フラットは荒れ、トップスピンは安定）。
+      const spinRisk = SPIN.GROUND.RISK_MULT[this.you.chargeSpin];
+      const risk = lob ? 0 : aimRisk(aimed, attr.timing) * spinRisk;
 
+      // トップスピンで横へ大きく狙うとショートクロス（spinAngle）。ロブは対象外。
+      const angled = spinAngle({
+        x: aimed + spread(-risk, risk),
+        y: BALL_R,
+        z: lob ? lerp(SHOT.LOB_Z, SHOT.LOB_ATTACK_Z, charge) + spread(-SHOT.LOB_Z_SPREAD, SHOT.LOB_Z_SPREAD)
+          : spread(depth, depth + SHOT.DRIVE_Z_SPREAD * SPIN.GROUND.DEPTH_SPREAD_MULT[this.you.chargeSpin]),
+      }, lob ? 'flat' : this.you.chargeSpin);
       return {
-        target: {
-          x: aimed + spread(-risk, risk),
-          y: BALL_R,
-          z: lob ? lerp(SHOT.LOB_Z, SHOT.LOB_ATTACK_Z, charge) : spread(depth, depth + SHOT.DRIVE_Z_SPREAD),
-        },
-        flight,
+        target: angled.target,
+        flight: flight * angled.tMult,
+        angle: angled.short, // ショートクロスにした度合い（hit() がネットの余裕を決めるのに使う）
         lob,
         // ガイド表示用（この狙いがどれだけ荒れるか）。実際の打球には上で反映済み。
         risk,
       };
+    }
+
+    /**
+     * ディップ（playerShot()）で足元を狙う相手。ネットから DIP.FOE_Z 以内に詰めている
+     * 相手がいなければ null（＝ディップにならず、ふつうの溜めなしトップスピン）。
+     * ダブルスは相手ペアのうちネットに近い方（前衛）を狙う。
+     * シングルスでネットへ詰めてくる途中（cpuNetRush）の cpu も「詰めている」に数える：
+     * こちらが打つ瞬間はまだ FOE_Z より後ろにいることが多いが、球が届く頃にはネット際にいる。
+     * 立ち位置だけで見ていた頃は、ベースラインから打つとほぼ毎回ふつうの溜めなしトップスピン
+     * （頂点 4.7m の山なり）になり、詰めてきた cpu に約145km/h のスマッシュで叩かれていた
+     * （ユーザー報告「ディップが初めから浮いていて、そのまま叩かれる」）。
+     */
+    dipTarget() {
+      const foe = this.doubles ? this.doublesFoes('you').near : this.cpu;
+      const rushing = !this.doubles && this.cpuNetRush;
+      return rushing || Math.abs(foe.z) <= DIP.FOE_Z ? foe : null;
     }
 
     /**
@@ -3690,10 +3971,10 @@
             z: zDir * lerp(HAWK.Z_MIN, HAWK.Z_MAX, charge),
           },
           flight: lerp(SHOT.TAP_T, SHOT.CHARGE_T, charge) * ground * HAWK.T_MULT,
-          // 球種は押したキー（B/V/C）のまま。溜めずに離したスライスでもドロップには
+          // 球種は押したキー（B/V/C）のまま。短く押してすぐ離したスライスでもドロップには
           // ならない（ドロップの分岐より手前で返しているため）＝ライン際を突く技になる。
           // AI には押したキーが無いので、通常の返球と同じ aiSpin() で混ぜる。
-          spin: who === 'you' ? this.you.chargeSpin : aiSpin(),
+          spin: who === 'you' ? this.you.chargeSpin : aiSpin(false, 0, false, 0, this.actor(who).spinPref.stroke),
           risk: 0,
         };
       }
@@ -3819,6 +4100,7 @@
       }
       this.phase = 'over';
       this.ball.live = false;
+      this.releaseBall();
       // 飛びつきボレーで飛び込んでいる最中に決まった（めったにない）なら、当てずにそこで止める
       ACTORS.forEach((w) => { this.actor(w).dive = null; });
       // 観客の歓声（sfx.point）用の決まり方。エース／ウィナーは相手の非（凡ミス）とは
@@ -3857,8 +4139,11 @@
       // サーブ権が移る前に（ブレークされたサーバー）。タイブレークにはブレークがない
       const server = this.servingPlayer();
       const inTiebreak = this.match.tiebreak;
+      const serveTeam = this.server;
       const result = this.match.awardPoint(winner);
       const mine = winner === 'you';
+      // 主審のスコアコール（読み上げる間は audio.js が置く）。サーブ権が移る前のサーバーで読む
+      this.hooks.sound('umpire', umpireCall(this.match, result, serveTeam));
       this.setMoods(winner, outcome, stakes, server,
         result.type !== 'point' && !inTiebreak && winner !== this.server);
       // この1点でコートを入れ替わるか（チェンジエンズ）。決まった直後のスコアで判定する
@@ -3899,7 +4184,7 @@
         this.hooks.call(`セット — ${mine ? 'YOU' : 'CPU'}`,
           `第${n}セット ${games.you}-${games.cpu} ／ セットカウント ${sets.you}-${sets.cpu}`);
         this.hooks.score();
-        this.after(TIMING.NEXT_POINT, () => this.startNextSet(changeover));
+        this.after(TIMING.NEXT_POINT, () => this.whenCourtClear(() => this.startNextSet(changeover)), 'pause');
         return;
       }
 
@@ -3925,11 +4210,11 @@
       // 濡れたコートは1ポイントごとに乾いていく（小雨が降っている間は小雨の濡れ具合までしか乾かない）
       const dryFloor = this.rain ? RAIN.DRIZZLE_WET : 0;
       if (this.wet > dryFloor) this.setWet(Math.max(dryFloor, this.wet - 1 / RAIN.WET_POINTS));
-      this.after(TIMING.NEXT_POINT, () => {
+      this.after(TIMING.NEXT_POINT, () => this.whenCourtClear(() => {
         if (this.rainDue()) this.beginRainDelay(changeover);
         else if (changeover) this.beginChangeover(changeover);
         else this.newPoint();
-      });
+      }), 'pause');
     }
 
     /* ---------------------------------------------------------- 練習モード */
@@ -4018,7 +4303,7 @@
       Object.assign(ball, {
         x: from.x, y: from.y, z: from.z, px: from.x, py: from.y, pz: from.z,
         live: true, last: 'cpu', bounces: 0, age: 0, sinceBounce: 0,
-        spin, curve: 0, wind: 0, windZ: 0, kick: false, reactBonus: 0,
+        spin, curve: 0, wind: 0, windZ: 0, kick: false, reactBonus: 0, lob: false,
         impact: FX.IMPACT_DURATION, impactPower: 0,
       }, solveShot(from, { x: feed.to.x, y: BALL_R, z: feed.to.z }, feed.t, feed.clearance, spin));
       this.rallyShots = 1;
@@ -4107,6 +4392,36 @@
 
     /* -------------------------------------------------------- 毎フレーム */
 
+    /**
+     * 足音（音は hooks.sound('step') で表示側へ。FOOTSTEP 参照）。速さは前のフレームからの移動で
+     * 測り、走った距離が STRIDE に達するごとに1歩。1フレームで TELEPORT_SPEED を超えて動いたのは
+     * 瞬間移動なので、足音にせず位置だけ取り直す。
+     */
+    tickFootsteps(dt) {
+      if (!(dt > 0)) return;
+      ACTORS.forEach((who) => {
+        if (!this.doubles && (who === 'youMate' || who === 'cpuMate')) return;
+        const a = this.actor(who);
+        const feet = a.feet;
+        if (!feet) {
+          a.feet = { x: a.x, z: a.z, dist: 0 };
+          return;
+        }
+        const speed = Math.hypot(a.x - feet.x, a.z - feet.z) / dt;
+        feet.x = a.x;
+        feet.z = a.z;
+        if (speed > FOOTSTEP.TELEPORT_SPEED || speed < FOOTSTEP.MIN_SPEED) {
+          feet.dist = 0;
+          return;
+        }
+        feet.dist += speed * dt;
+        if (feet.dist >= FOOTSTEP.STRIDE) {
+          feet.dist -= FOOTSTEP.STRIDE;
+          this.hooks.sound('step', TEAM_OF[who], Math.min(1, speed / PLAYER.SPEED));
+        }
+      });
+    }
+
     update(dt) {
       // マッチポイントの演出の間は、試合そのもの（タイマー・選手・球・溜め）を止める。
       // チェンジエンズの明転だけは進める（タイブレークの入れ替わりの直後に演出が始まると、
@@ -4127,6 +4442,9 @@
         return;
       }
       this.tickRain(dt);
+      this.ballKidLeft = Math.max(0, this.ballKidLeft - dt);
+      if (this.netBallRest) this.netBallRest.left = Math.max(0, this.netBallRest.left - dt);
+      this.tickLooseBalls(dt);
       this.tickTimers(dt);
       this.tickChangeover(dt);
       this.tickMoods(dt);
@@ -4141,6 +4459,7 @@
       this.ball.impact = Math.max(0, this.ball.impact - dt);
 
       this.movePlayers(dt);
+      this.tickFootsteps(dt);
       this.tickPractice();
 
       // 物理は固定ステップで刻む（フレームレート非依存）
@@ -4196,13 +4515,34 @@
      * 跳躍の長さ(秒)と、そのうち踏み切りに使う割合。打ち方ごとの定数を1か所に引き当てる。
      * スマッシュは跳ぶ高さ(lift)も持たせる：打点で毎回変わる（smashLift()）ので定数で
      * 引き当てられない。0 なら跳ばない＝体は浮かず、この時計で振り出しだけが進む。
+     * スマッシュは跳ぶ高さから実際の重力で長さを決める（PLAYER.SMASH_WINDUP_T の上のコメント）：
+     * 頂点まで √(2h/g)（振りかぶりの最低限 SMASH_WINDUP_T より短ければそちら）、頂点から
+     * 着地まで同じだけ（最低限 SMASH_LEAP_TAIL）。rise は頂点の位置（span に対する割合）。
      * @param {'smash'|'jackknife'} kind
      * @param {number} [lift] スマッシュで跳ぶ高さ(m)
+     * @param {boolean} [dunk] ダンクスマッシュか（AI が当たる瞬間にその技で打つかの印）
      */
-    leapTiming(kind, lift = 0) {
-      return kind === 'jackknife'
-        ? { span: SPECIAL.JACK.LEAP_T, rise: SPECIAL.JACK.LEAP_RISE }
-        : { span: PLAYER.SMASH_LEAP_T, rise: PLAYER.SMASH_LEAP_RISE, lift };
+    leapTiming(kind, lift = 0, dunk = false) {
+      if (kind === 'jackknife') {
+        // ジャックナイフは毎回同じ高さ（SWING.JACK.JUMP_H）。頂点で当てる
+        const h = SWING.JACK.JUMP_H;
+        const air = jumpAirT(h);
+        return { ...apexLeap(air, air, SPECIAL.JACK.LEAP_TAIL), lift: h };
+      }
+      const air = jumpAirT(lift);
+      return { ...apexLeap(Math.max(air, PLAYER.SMASH_WINDUP_T), air, PLAYER.SMASH_LEAP_TAIL), lift, dunk };
+    }
+
+    /**
+     * スマッシュで跳んだ後に高さ（leap.lift）を寄せ直したら、着地までの長さもその高さに
+     * 合わせる。頂点の時刻（踏み切ってからの秒数）はそのまま＝体は跳んだときに決まった
+     * 頂点を通る放物線で、高さだけが変わる。
+     * @param {object} leap
+     */
+    fitLeapToLift(leap) {
+      const elapsed = leap.span - leap.t;
+      Object.assign(leap, apexLeap(leap.span * leap.rise, jumpAirT(leap.lift), PLAYER.SMASH_LEAP_TAIL));
+      leap.t = leap.span - elapsed;
     }
 
     /**
@@ -4287,9 +4627,10 @@
         ? this.contactPeak(SPECIAL.JACK.MIN_Y).tAbove
         : contact.t;
       if (until === null) return;
-      const { span, rise } = this.leapTiming(kind);
-      if (until > span * rise) return;
-      this.startLeap(kind, 'you', this.leapTiming(kind, smashLift(contact.y, move === 'dunkSmash')));
+      const dunk = move === 'dunkSmash';
+      const timing = this.leapTiming(kind, smashLift(contact.y, dunk), dunk);
+      if (until > timing.span * timing.rise) return;
+      this.startLeap(kind, 'you', timing);
     }
 
     /**
@@ -4297,7 +4638,7 @@
      * 跳び始める。** 以前は AI だけ当たった瞬間（hit()）から跳んでいたので、跳ぶのと振るのが
      * 同時に見えた（ユーザー報告）。AI には「溜めを離す」瞬間が無いので、いつ・どの高さで
      * 振るか（swingAiAt() の当たり判定）を aiContact() で先読みし、そこで跳んで打つ1打に
-     * なるなら（aiLeapPlan()）、残りが踏み切りぶん（LEAP_T×LEAP_RISE）を切ったところで跳ぶ。
+     * なるなら（aiLeapPlan()）、残りが頂点までの時間（leapTiming() の span×rise）を切ったところで跳ぶ。
      * 当たるころには頂点にいて、空中で振り始める。
      * 技（ジャックナイフ・ダンクスマッシュ）にするかは跳ぶときに決まり、跳んだ AI だけが当たる
      * 瞬間にその技で打つ（pickAiSpecial()）＝跳ばずに技が出ることはない。見込みどおりに
@@ -4345,7 +4686,7 @@
       const smash = contact.y >= CPU.SMASH_MIN_Y && contact.vy <= CPU.SMASH_FALLING_VY
         && Math.abs(actor.z) <= CPU.SMASH_Z_MAX;
       if (dunk || smash) {
-        return { kind: 'smash', timing: { ...this.leapTiming('smash', smashLift(contact.y, dunk)), dunk } };
+        return { kind: 'smash', timing: this.leapTiming('smash', smashLift(contact.y, dunk), dunk) };
       }
       const jack = this.jackCommit[who] && this.usesLeft('jackknife', who) > 0
         && actor.speed <= JACK.MAX_SPEED && contact.bounces >= 1 && contact.y >= JACK.MIN_Y
@@ -4386,6 +4727,7 @@
       }
       const target = smashLift(contact.y, leap.dunk);
       leap.lift += (target - leap.lift) * (1 - Math.exp(-dt / SWING.SMASH_LIFT_FOLLOW_T));
+      this.fitLeapToLift(leap);
     }
 
     /**
@@ -4437,6 +4779,7 @@
       const target = this.youSmashLift(move);
       if (target === null) return; // 打点が分からなくなった（届かない所へ動いた）ら今の高さのまま
       leap.lift += (target - leap.lift) * (1 - Math.exp(-dt / SWING.SMASH_LIFT_FOLLOW_T));
+      this.fitLeapToLift(leap);
     }
 
     /**
@@ -4524,7 +4867,10 @@
       // テイクバックではなく「頭の後ろに担ぐ振りかぶり」の構えにする（そのまま離せば
       // スマッシュになる、ということが構えの時点で見て分かる）。
       const windUpSmash = this.you.charging && !!this.smashHint && this.smashHint.ready;
-      this.you.prep = windUpSmash
+      // 溜めていなくても、叩けるロブが上がってきて間に合うなら、実際の選手と同じく半身になって
+      // 逆手で球を指す（振り付け MOTION.SMASH の φ0）。一人称では、この手の先が照準になる。
+      const pointAtLob = !this.you.charging && !!this.smashHint && this.smashHint.inTime;
+      this.you.prep = windUpSmash || pointAtLob
         ? 'smash'
         : this.you.charging
           ? this.you.chargeStroke
@@ -4632,6 +4978,45 @@
     }
 
     /**
+     * 足さばきの自動補正（PLAYER.FOOTWORK）で寄る先。打つと決めている（溜めている／離して
+     * 球を待っている）ときだけ、これから LEAD_T 秒の軌道のうち打てる球（checkSwings() と
+     * 同じ条件）がいちばん近くを通る点を探す。いちばん近くを通るのが LEAD_T より先なら
+     * まだ動かない（最後のひと調整だけを受け持つ。大きく寄るのは手動）。そこが手の届く範囲を少しだけ外れているなら、
+     * 通り道が REACH×INNER に入るところまで、その点のほうへ寄った位置を返す。
+     * もう届く球・半歩では届かない球・必殺技を乗せて離した1打（届く範囲が技ごとに違う）は対象外。
+     * @returns {{x:number, z:number}|null}
+     */
+    footworkTarget() {
+      const F = PLAYER.FOOTWORK;
+      const ball = this.ball;
+      const you = this.you;
+      if (!F.ON || this.phase !== 'rally' || !ball.live || ball.last === 'you') return null;
+      if (!you.charging && !(you.swing > 0)) return null;
+      if (you.special) return null;
+      const reach = PLAYER.REACH * this.reachMult();
+      let best = null;
+      let last = null;
+      // 区間を探すのではなく全サンプルを覗くだけなので、accept は常に false を返す
+      predictWindow(ball, (at) => {
+        if (at.z >= PLAYER.NET_MARGIN || at.y >= PLAYER.REACH_Y) return false;
+        if (this.serveInFlight && at.bounces < 1) return false;
+        const d = Math.hypot(at.x - you.x, at.z - you.z);
+        last = d;
+        if (!best || d < best.d) best = { x: at.x, z: at.z, d };
+        return false;
+      }, F.LEAD_T, 1);
+      // 見た範囲の最後でもまだ近づいている＝いちばん近くを通るのは LEAD_T より先。まだ動かない
+      if (!best || last === best.d) return null;
+      if (best.d <= reach * F.INNER || best.d > reach * F.OUTER) return null;
+      const k = (best.d - reach * F.INNER) / best.d;
+      const bounds = this.youBounds();
+      return {
+        x: clamp(you.x + (best.x - you.x) * k, bounds.xMin, bounds.xMax),
+        z: clamp(you.z + (best.z - you.z) * k, bounds.zMin, bounds.zMax),
+      };
+    }
+
+    /**
      * ツイーナーを狙って背走している間だけ掛かる足の速さの倍率（それ以外は常に1）。
      * ロブで抜かれた球はバウンド後 12m/s 前後で後ろへ抜けていくので、通常の足
      * （PLAYER.SPEED=7.2m/s）では「ボールに追い越される一瞬」にしか手が届かない
@@ -4683,9 +5068,22 @@
         const hasInput = mx !== 0 || mz !== 0;
         const maxSpeed = PLAYER.SPEED * this.you.attr.speed
           * this.staminaSpeedMult(this.you.stamina) * this.tweenerChaseMult();
-        const desiredVx = hasInput ? (mx / len) * maxSpeed : 0;
-        const desiredVz = hasInput ? (mz / len) * maxSpeed : 0;
-        const rate = (hasInput ? PLAYER.ACCEL : PLAYER.DECEL) * dt;
+        let desiredVx = hasInput ? (mx / len) * maxSpeed : 0;
+        let desiredVz = hasInput ? (mz / len) * maxSpeed : 0;
+        // 移動キーを押していなければ、届きそうで届かない球へ半歩だけ自分から寄る
+        // （PLAYER.FOOTWORK）。寄る先に近づくほど遅くして、行き過ぎないようにする。
+        const step = hasInput ? null : this.footworkTarget();
+        if (step) {
+          const dx = step.x - this.you.x;
+          const dz = step.z - this.you.z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > PLAYER.FOOTWORK.ARRIVE) {
+            const speed = Math.min(PLAYER.FOOTWORK.SPEED, Math.sqrt(2 * PLAYER.DECEL * dist));
+            desiredVx = (dx / dist) * speed;
+            desiredVz = (dz / dist) * speed;
+          }
+        }
+        const rate = (hasInput || step ? PLAYER.ACCEL : PLAYER.DECEL) * dt;
         const v = approach2D(this.you.vx, this.you.vz, desiredVx, desiredVz, rate);
         this.you.vx = v.x;
         this.you.vz = v.z;
@@ -4789,7 +5187,7 @@
      */
     rollAiCommits(who) {
       const on = this.aiSpecialsOn();
-      const moves = this.aiMoves();
+      const moves = this.aiMoves(who);
       this.dashCommit[who] = on && moves.indexOf('shukuchi') !== -1
         && Math.random() < CPU.SPECIAL_CHANCE;
       this.diveCommit[who] = on && moves.indexOf('divingVolley') !== -1
@@ -4845,7 +5243,7 @@
         ? netRushPosition(this.ball, 1, this.cpu)
         : null;
       const target = incoming
-        ? rushTarget || chasePosition(this.ball, 1, this.cpu, undefined, !this.serveInFlight)
+        ? rushTarget || chasePosition(this.ball, 1, this.cpu, undefined, !this.serveInFlight, aiVolleyZ(this, 'cpu'))
         : homePosition(approachingNet);
       const speed = incoming || approachingNet ? PLAYER.CPU_CHASE : PLAYER.CPU_RECOVER;
       this.moveIfRecovered('cpu', this.cpu, cpuBefore, target, speed, dt);
@@ -4894,7 +5292,7 @@
       const cpuFront = () => frontPosition(this.doublesFoes(frontKey).back, back, DOUBLES.NET_Z_CPU);
       if (cpuTeamChasing && this.doublesResponder('cpu') === backKey) {
         if (this.reactTimers[backKey] <= 0) {
-          this.moveIfRecovered(backKey, back, backBefore, chasePosition(ball, 1, back, undefined, !this.serveInFlight), PLAYER.CPU_CHASE, dt);
+          this.moveIfRecovered(backKey, back, backBefore, chasePosition(ball, 1, back, undefined, !this.serveInFlight, aiVolleyZ(this, backKey)), PLAYER.CPU_CHASE, dt);
         } else {
           back.speed = 0;
         }
@@ -4905,7 +5303,7 @@
           poach || cpuFront(), poach ? PLAYER.CPU_CHASE : DOUBLES.FRONT_MOVE, dt);
       } else if (cpuTeamChasing) {
         if (this.reactTimers[frontKey] <= 0) {
-          this.moveIfRecovered(frontKey, front, frontBefore, chasePosition(ball, 1, front, undefined, !this.serveInFlight), PLAYER.CPU_CHASE, dt);
+          this.moveIfRecovered(frontKey, front, frontBefore, chasePosition(ball, 1, front, undefined, !this.serveInFlight, aiVolleyZ(this, frontKey)), PLAYER.CPU_CHASE, dt);
         } else {
           front.speed = 0;
         }
@@ -4924,7 +5322,7 @@
         && this.doublesResponder('you') === 'youMate';
       const mateSmashNearZ = this.youMateFormation === 'back' ? DOUBLES.BACK_SMASH_Z : undefined;
       if (mateChasing && this.reactTimers.youMate <= 0) {
-        this.moveIfRecovered('youMate', this.youMate, youMateBefore, chasePosition(ball, -1, this.youMate, mateSmashNearZ, !this.serveInFlight), PLAYER.CPU_CHASE, dt);
+        this.moveIfRecovered('youMate', this.youMate, youMateBefore, chasePosition(ball, -1, this.youMate, mateSmashNearZ, !this.serveInFlight, aiVolleyZ(this, 'youMate')), PLAYER.CPU_CHASE, dt);
       } else if (mateChasing) {
         this.youMate.speed = 0;
       } else if (this.hasFrontPlayer('you')) {
@@ -4987,7 +5385,9 @@
       const slow = clamp((CPU.CHANCE_SPEED_FAST - this.ball.shotSpeed)
         / (CPU.CHANCE_SPEED_FAST - CPU.CHANCE_SPEED_SLOW), 0, 1);
       const ready = clamp(player.settleT / CPU.CHANCE_SETTLE_T, 0, 1);
-      return slow * ready * CPU.CHANCE_ATTACK;
+      // 低く滑るスライスは遅くても叩きにくい（SPIN.GROUND.SLICE.CHANCE_MULT）
+      const spin = this.ball.spin === 'slice' ? SPIN.GROUND.SLICE.CHANCE_MULT : 1;
+      return slow * ready * spin * CPU.CHANCE_ATTACK;
     }
 
     /**
@@ -5040,9 +5440,15 @@
       const dx = stay ? 0 : toX;
       const dz = stay ? 0 : toZ;
       const dist = Math.hypot(dx, dz);
-      // 能力値「移動速度」×スタミナ。どちらも倍率なので掛ける順序には依存しない。
-      const cappedSpeed = speed * actor.attr.speed * this.staminaSpeedMult(actor.stamina);
-      const step = Math.min(cappedSpeed * dt, dist);
+      // 能力値「移動速度」×スタミナ×後ろ向きに下がる遅さ。どれも倍率なので掛ける順序には依存しない。
+      const cappedSpeed = speed * actor.attr.speed * this.staminaSpeedMult(actor.stamina)
+        * this.backpedalMult(actor, dx, dz, dist);
+      // 着く時刻の決まった目標（スマッシュの落下点。ai.smashApproach の arriveIn）は、
+      // 球が来る CPU.SMASH_ARRIVE_LEAD 秒前にちょうど着く速さで寄る（早く着いて棒立ちしない）。
+      const paced = target.arriveIn === undefined
+        ? cappedSpeed
+        : Math.min(cappedSpeed, dist / Math.max(target.arriveIn - CPU.SMASH_ARRIVE_LEAD, dt));
+      const step = Math.min(paced * dt, dist);
       if (dist > 0) {
         actor.x += (dx / dist) * step;
         actor.z += (dz / dist) * step;
@@ -5061,6 +5467,24 @@
       // 状況が「苦しい」と誤判定されるので、その打ち消しに使う（hit() のスマッシュ）。
       actor.settleT = actor.speed <= CPU.SETTLE_SPEED ? actor.settleT + dt : 0;
       this.drainStamina(actor, moved);
+    }
+
+    /**
+     * AI（cpu/cpuMate/youMate）が、まだ弾んでいない向かってくるロブを追って後ろ（ネットから
+     * 遠ざかる向き）へ下がるときの速さの倍率。真後ろなら CPU.BACKPEDAL_MULT、真横なら1で、
+     * その間は下がる成分の割合でなめらかにつなぐ。
+     * 以前は後ろへも前と同じ全速で下がれたので、ネット前の CPU は頭上を越えたロブにも
+     * 下がりながら追いついて叩けた（ロブで頭を越して決まることが normal 以上ではほぼ無かった）。
+     * 定位置へ戻る動きや、弾んだ後の球を追う動きには掛けない（向きを変えて走れる）。
+     * ロブ以外の深い球にも掛けない：掛けると normal の CPU がフル溜めのフラットを返せる率が
+     * 80%→63% まで落ち、ベースライン同士のラリーの釣り合いまで変わってしまった。
+     * 人間（you）は movePlayers() が動かすので、ここは通らない＝人間の下がる速さは変わらない。
+     */
+    backpedalMult(actor, dx, dz, dist) {
+      const ball = this.ball;
+      if (dist <= 0 || !ball.live || !ball.lob || ball.bounces > 0 || ball.vz * actor.netDir >= 0) return 1;
+      const back = clamp(-actor.netDir * dz / dist, 0, 1);
+      return lerp(1, CPU.BACKPEDAL_MULT, back);
     }
 
     stepBall(dt) {
@@ -5110,6 +5534,7 @@
           ball.y = Math.max(ball.y, BALL_R);
           ball.vx = ball.vy = ball.vz = 0;
           ball.netFall = false;
+          if (!this.practice && OFFICIALS.BALLKID.PICKUP.ENABLED) this.planBallKid(ball.x, ball.z);
           if (this.trail.length < TRAIL.MAX_POINTS) {
             this.trail.push({ x: ball.x, y: ball.y, z: ball.z });
           }
@@ -5127,6 +5552,7 @@
       ball.sinceBounce += dt;
 
       if (hitsNet(ball)) {
+        this.netHit = { ...netCrossing(ball), vz: ball.vz };
         // サーブは対象外（実際のルールのレットと混同しないよう常にフォールトのまま。
         // config.js の NET のコメント参照）。ラリー中だけ、ごく低い確率でネットコードに
         // 救われてそのまま相手コートへ入り続ける＝ネットイン。
@@ -5153,7 +5579,12 @@
 
       if (this.phase === 'rally') this.checkSwings();
 
-      if (Math.abs(ball.z) > BOUNDS.Z || Math.abs(ball.x) > BOUNDS.X) {
+      // スタンドの壁に届いた（壁の上を越えて客席へ向かう球も含む）。以前は BOUNDS（z=±24）まで
+      // 飛ばしてから決めていたため、深い球が壁（z=±19）をすり抜けて見えていた。壁の手前は
+      // 選手の届く範囲（PLAYER.Z_FAR_MARGIN）より十分外なので、ここで決めても結果は変わらない
+      const W = standWalls();
+      const atWall = Math.abs(ball.z) > W.z - BALL_R || Math.abs(ball.x) > W.x - BALL_R;
+      if (atWall || Math.abs(ball.z) > BOUNDS.Z || Math.abs(ball.x) > BOUNDS.X) {
         // bounces>=1 ＝ bounce() が1バウンド目をイン（サーブならサービスボックス内）と
         // 認めたということ。つまりこの球は「アウト」ではなく、インで弾んだ後レシーバーが
         // 返せず、2バウンド目より先にこの範囲まで転がり出ただけ。ベースライン際に落ちた
@@ -5338,9 +5769,10 @@
       // 止めておく（サーブ待ちの 'serve' のままにすると、そのまま次のトスが上がる）。
       this.phase = 'fault';
       this.serveInFlight = false;
-      this.ball.live = false; // 転がり続けずにその場で止める（ポイントが決まったときと同じ扱い）
+      this.ball.live = false; // 本物の球はその場で止め、動きは片付け前の球へ引き継ぐ
+      this.releaseBall();
       this.hooks.call('フォールト', reason);
-      this.after(TIMING.FAULT_CALL, () => this.retryServe(reason));
+      this.after(TIMING.FAULT_CALL, () => this.whenCourtClear(() => this.retryServe(reason)), 'pause');
     }
 
     checkSwings() {
@@ -5437,7 +5869,7 @@
     }
 
     /**
-     * AI の飛びつきボレー（Extreme のみ。SPECIAL.AI.MOVES_ALL 参照）。
+     * AI の飛びつきボレー（Extreme で、持ち技にしている選手のみ。config.SPECIAL_SIGNATURES 参照）。
      * 人間の条件（SPECIAL_MATCH.divingVolley＝「ノーバウンドだが、普通に振ったのでは
      * 届かない」）をそのまま AI の当たり判定へ移したもので、伸びたリーチ
      * （SPECIAL.DIVE.REACH_MULT）でだけ届く球のときに飛び込むと決め、この1打に技が乗る旗を
@@ -5452,7 +5884,7 @@
      */
     tryAiDive(who, ball, reach) {
       if (!this.aiSpecialsOn() || !this.diveCommit[who]) return null;
-      if (this.aiMoves().indexOf('divingVolley') === -1) return null;
+      if (this.aiMoves(who).indexOf('divingVolley') === -1) return null;
       if (this.usesLeft('divingVolley', who) <= 0) return null;
       if (ball.bounces !== 0) return null; // ボレーの場面だけ（バウンド後の球は対象外）
       const actor = this.actor(who);
@@ -5595,10 +6027,268 @@
       actor.dive = null;
     }
 
+    /* ---------------------------------------------------------- ボールボーイ */
+
+    /**
+     * ネットに掛かって床で止まった球（ゲームの座標 x, z）を拾いに行く段取りを決め、
+     * this.netBallRest に置く。ボールボーイの持ち場（OFFICIALS.BALLKID.NET）は会場の座標なので、
+     * 段取りも会場の座標で持つ（チェンジエンズは戻りきるまで待たせるので、途中で回らない）。
+     * 行くのは球と同じ側（ネットのこちら側／向こう側）の子。球の横 REACH の所に立ってかがむ。
+     * 道のりの形は planRoute()。ネット際は次のポイントを待たせるので NET_SPEED で全力で走る。
+     */
+    planBallKid(x, z) {
+      const P = OFFICIALS.BALLKID.PICKUP;
+      const kids = OFFICIALS.BALLKID.NET;
+      const k = this.endsSwapped ? -1 : 1;
+      const ball = { x: x * k, z: z * k };
+      const dist = (c) => Math.hypot(c.x - ball.x, c.z - ball.z);
+      let kid = kids.findIndex((c) => Math.sign(c.z) === Math.sign(ball.z));
+      if (kid < 0) kid = dist(kids[0]) <= dist(kids[1]) ? 0 : 1;
+      const home = kids[kid];
+      const side = Math.sign(home.x - ball.x) || Math.sign(home.x) || 1;
+      const stand = {
+        x: ball.x + side * P.REACH,
+        z: (Math.sign(home.z) || 1) * Math.max(Math.abs(ball.z), P.NET_GAP),
+      };
+      this.netBallRest = { kid, ball, ...planRoute(home, [{ ball, stand }], P.DELAY, P.NET_SPEED) };
+      this.netBallRest.left = this.netBallRest.end; // 段取りの残り秒数（表示側の時計）
+      this.ballKidLeft = Math.max(this.ballKidLeft, this.netBallRest.left);
+    }
+
+    /**
+     * 決まった球の動きを、片付け前の球（this.looseBalls）へ引き継ぐ。本物の球はその場で止めて
+     * 隠し（ball.parked）、次のサーブでは新しい球をサーバーが持つ。ネットに掛かった球は
+     * 別の段取り（planBallKid()）、練習モードは今まで通り止めるだけ。壁の上を越えていく球は
+     * 客席へ飛んで行って消える（tickLooseBalls() の crowd）。
+     */
+    releaseBall() {
+      const b = this.ball;
+      if (this.practice || b.netFall || b.parked || !OFFICIALS.BALLKID.PICKUP.ENABLED) return;
+      b.parked = true;
+      const W = standWalls();
+      const k = this.endsSwapped ? -1 : 1;
+      const x = b.x * k;
+      const z = b.z * k;
+      if (Math.abs(x) > W.x || Math.abs(z) > W.z) return; // 保険（壁の外まで出てしまった球）
+      const y = Math.max(b.y, BALL_R);
+      this.looseBalls.push({
+        id: ++this.looseSeq, x, y, z, px: x, py: y, pz: z,
+        vx: b.vx * k, vy: b.vy, vz: b.vz * k, spin: b.spin || 'flat',
+        rolling: false, rest: false, plan: null, left: 0, crowd: null,
+      });
+    }
+
+    /**
+     * 片付け前の球を1フレーム進める。弾む（reflectBounce）→ 弾みが小さくなったら転がる →
+     * 止まる。スタンドの壁では跳ね返り、壁より高く越えたら客席へ消える。止まったら、試合が
+     * 止まっている間（ポイント間・フォールトの後。壁際の球はサーブの構えの間も）にコーナーの
+     * ボールボーイを向かわせる。ラリー中は拾いに出ない。
+     */
+    tickLooseBalls(dt) {
+      if (!this.looseBalls.length) return;
+      const L = OFFICIALS.BALLKID.LOOSE;
+      const W = standWalls();
+      const idle = this.phase === 'over' || this.phase === 'fault';
+      this.looseBalls = this.looseBalls.filter((b) => {
+        if (b.plan) {
+          b.left -= dt;
+          return b.left > 0;
+        }
+        if (b.crowd) return this.tickCrowdBall(b, dt, W);
+        if (!b.rest) {
+          if (!b.rolling) {
+            integrate(b, dt);
+            if (b.y <= BALL_R && b.vy < 0) {
+              const impact = Math.hypot(b.vx, b.vy, b.vz);
+              reflectBounce(b);
+              if (impact >= L.SOUND_MIN) this.hooks.sound('bounce', b.spin, impact);
+              if (b.vy < L.ROLL_VY) {
+                b.rolling = true;
+                b.y = BALL_R;
+                b.vy = 0;
+              }
+            }
+          } else {
+            b.px = b.x;
+            b.py = b.y;
+            b.pz = b.z;
+            const speed = Math.hypot(b.vx, b.vz);
+            const slow = Math.max(0, speed - L.ROLL_DECEL * dt);
+            if (slow < L.STOP_SPEED) {
+              b.vx = b.vz = 0;
+              b.rest = true;
+            } else {
+              b.vx *= slow / speed;
+              b.vz *= slow / speed;
+              b.x += b.vx * dt;
+              b.z += b.vz * dt;
+            }
+          }
+          // ネットは越えずに網で止まる（白帯より上を越えた球はそのまま向こうへ）
+          if (hitsNet(b)) {
+            b.z = b.pz;
+            b.vz = -b.vz * L.NET_RESTITUTION;
+            b.vx *= L.NET_RESTITUTION;
+          }
+          for (const axis of ['x', 'z']) {
+            const lim = W[axis] - BALL_R;
+            if (Math.abs(b[axis]) <= lim) continue;
+            if (b.y > STANDS.HEIGHT) { // 壁の上を越えて客席へ（跳ね返らずにそのまま飛んで行く）
+              b.crowd = { axis, t: 0, keep: null };
+              break;
+            }
+            const v = 'v' + axis;
+            const impact = Math.abs(b[v]);
+            b[axis] = Math.sign(b[axis]) * lim;
+            b[v] = -b[v] * L.WALL_RESTITUTION;
+            if (impact >= L.SOUND_MIN) this.hooks.sound('bounce', 'flat', impact);
+          }
+        }
+        return true;
+      });
+      this.planCornerTrips(idle);
+    }
+
+    /**
+     * 壁の上を越えて客席へ飛び込んだ球。スタンドの床（standFloor()：壁の上面と観客席の段）で
+     * 弾み、段の蹴上げや観客席のいちばん後ろ（STAND_DEPTH。観客に当たる）には跳ね返されて、
+     * 観客の間で止まる。止まってから CROWD_KEEP 秒は見せておき（観客が拾って持って帰る）、
+     * ボールボーイは拾いに行かない。
+     * @returns {boolean} まだ残しておくか
+     */
+    tickCrowdBall(b, dt, W) {
+      const L = OFFICIALS.BALLKID.LOOSE;
+      const c = b.crowd;
+      c.t += dt;
+      if (c.keep !== null) {
+        c.keep += dt;
+        return c.keep < L.CROWD_KEEP;
+      }
+      if (c.t > L.CROWD_SEC) return false; // 保険（どこにも落ち着かない球）
+      integrate(b, dt);
+      const ax = c.axis;
+      if (Math.abs(b[ax]) - W[ax] > STAND_DEPTH) {
+        b[ax] = Math.sign(b[ax]) * (W[ax] + STAND_DEPTH);
+        b['v' + ax] = -b['v' + ax] * L.WALL_RESTITUTION;
+      }
+      const floor = standFloor(Math.abs(b[ax]) - W[ax]);
+      if (b.y >= floor + BALL_R) return true;
+      const before = standFloor(Math.abs(b['p' + ax]) - W[ax]);
+      if (before !== floor && b.py < floor + BALL_R) {
+        // 1段上の段の蹴上げに当たった：外へ向かう速さを跳ね返して元の段へ戻す
+        b[ax] = b['p' + ax];
+        b['v' + ax] = -b['v' + ax] * L.WALL_RESTITUTION;
+        return true;
+      }
+      const impact = Math.hypot(b.vx, b.vy, b.vz);
+      b.y = floor + BALL_R;
+      if (-b.vy < L.ROLL_VY) {
+        b.vx = b.vy = b.vz = 0;
+        c.keep = 0;
+        return true;
+      }
+      b.vy = -b.vy * L.CROWD_RESTITUTION;
+      b.vx *= L.CROWD_FRICTION;
+      b.vz *= L.CROWD_FRICTION;
+      if (impact >= L.SOUND_MIN) this.hooks.sound('bounce', 'flat', impact);
+      return true;
+    }
+
+    /**
+     * 止まった片付け前の球を、コーナーのボールボーイに拾わせる。球はそれぞれいちばん近い子の
+     * 受け持ちで、受け持ちの球がみな止まったら、1回の道のりで近い順に全部拾ってから持ち場へ
+     * 戻る（1つずつ往復しない）。その子が拾いに出ている間に止まった球は、戻ってから次の道のりで。
+     * ポイント間・フォールトの後（idle）に出る。サーブの構えの間は、受け持ちの球がみな選手の
+     * 動き回る範囲の外（壁際）なら出る（行き帰りも範囲の外）。範囲の中の球を拾う道のりは、
+     * 戻りきるまで次のポイントを待たせる。客席に飛び込んだ球（crowd）は拾わない。
+     */
+    planCornerTrips(idle) {
+      const P = OFFICIALS.BALLKID.PICKUP;
+      const kids = OFFICIALS.BALLKID.CORNER;
+      const busy = new Set(this.looseBalls.filter((b) => b.plan).map((b) => b.plan.kid));
+      const near = (i, b) => Math.hypot(kids[i].x - b.x, kids[i].z - b.z);
+      const mine = kids.map(() => []);
+      this.looseBalls.forEach((b) => {
+        if (b.plan || b.crowd) return;
+        mine[kids.reduce((best, _, i) => (near(i, b) < near(best, b) ? i : best), 0)].push(b);
+      });
+      mine.forEach((balls, kid) => {
+        if (!balls.length || busy.has(kid) || balls.some((b) => !b.rest)) return;
+        const inside = balls.some(inPlayArea);
+        if (!idle && !(this.phase === 'serve' && !inside)) return;
+        // 近い順にたどる（いまいる所からいちばん近い球へ、を繰り返す）
+        const home = kids[kid];
+        const order = [];
+        const left = balls.slice();
+        let at = home;
+        while (left.length) {
+          let i = 0;
+          left.forEach((b, j) => {
+            if (Math.hypot(b.x - at.x, b.z - at.z) < Math.hypot(left[i].x - at.x, left[i].z - at.z)) i = j;
+          });
+          const b = left.splice(i, 1)[0];
+          const stand = standBeside(b, at);
+          order.push({ b, ball: { x: b.x, z: b.z }, stand });
+          at = stand;
+        }
+        const trip = { kid, ...planRoute(home, order, P.CORNER_DELAY, P.SPEED) };
+        order.forEach(({ b }, i) => {
+          b.plan = trip;
+          b.pickAt = trip.picks[i];
+          b.left = trip.end;
+        });
+        if (inside) this.ballKidLeft = Math.max(this.ballKidLeft, trip.end);
+      });
+    }
+
+    /**
+     * ボールボーイがコートから戻りきってから fn を呼ぶ（まだ途中なら、戻りきる時刻まで待つ）。
+     * 選手の動き回る範囲で片付け前の球がまだ転がっている間も、止まって拾われるまで待つ。
+     */
+    whenCourtClear(fn) {
+      if (this.ballKidLeft > 0) {
+        this.after(this.ballKidLeft, () => this.whenCourtClear(fn), 'pause');
+      } else if (this.looseBalls.some((b) => !b.plan && inPlayArea(b))) {
+        this.after(OFFICIALS.BALLKID.LOOSE.RECHECK, () => this.whenCourtClear(fn), 'pause');
+      } else {
+        fn();
+      }
+    }
+
     /* ---------------------------------------------------------- タイマー */
 
-    after(seconds, fn) {
-      this.timers.push({ remaining: seconds, fn });
+    /**
+     * @param {number} seconds
+     * @param {Function} fn
+     * @param {'pause'|'mood'} [tag] 'pause'＝演出の「間」（Space の skipPause() でその場で鳴らす）、
+     *   'mood'＝感情表現に合わせた効果音（skipPause() で捨てる。次のポイントで鳴らないように）
+     */
+    after(seconds, fn, tag) {
+      this.timers.push({ remaining: seconds, fn, tag });
+    }
+
+    /**
+     * 演出の「間」を切り上げる（Space）。ポイント・セットが決まった後の一拍（決まったコールと
+     * 感情表現を見せる TIMING.NEXT_POINT）、フォールトの後の一拍（FAULT_CALL）、試合が決まって
+     * から締めのカットまで（FINALE.DELAY）、雨天中断の明けの一拍（RAIN.RESUME_T）が対象。
+     * ボールボーイの片付けも終わったことにして（転がっている球・ネットの球は消える）、待って
+     * いた続き（次のポイント・チェンジエンズ・セカンドサーブ・締めのカット）をその場で始める。
+     * 始まった続きが別の演出（チェンジエンズ・マッチポイント・締めのカット）なら、それは次の
+     * Space で飛ばす（1回の押下で2つ先まで飛ばない）。
+     * @returns {boolean} 切り上げたか
+     */
+    skipPause() {
+      if (!this.timers.some((t) => t.tag === 'pause')) return false;
+      this.timers = this.timers.filter((t) => t.tag !== 'mood');
+      ACTORS.forEach((w) => { this.actor(w).mood = null; });
+      this.looseBalls = [];
+      this.netBallRest = null;
+      this.ballKidLeft = 0;
+      // 片付けは済んだので、鳴らした続きが whenCourtClear() で待ち直すことはない
+      const due = this.timers.filter((t) => t.tag === 'pause');
+      this.timers = this.timers.filter((t) => t.tag !== 'pause');
+      due.forEach((t) => t.fn());
+      return true;
     }
 
     clearTimers() {
