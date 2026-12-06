@@ -610,14 +610,14 @@
     //   ちょうど上がりばな＝この技の打点になる（ジャックナイフが最高点を見るのと逆）。
     // ・**溜めは見ない**。相手の球威を使ってコンパクトに合わせる打ち方なので、溜めが
     //   浅くても速い球になる（specialShot 参照）。
-    // ・ただし**ロブ（Shift）とドロップショット（C をほとんど溜めずに離す）では出さない**。
+    // ・ただし**ロブ（Shift）とドロップショット（C を短く押してすぐ離す）では出さない**。
     //   どちらも「叩かない」ことを選んだ1打で、溜めを見ない技がそこまで拾うと、
     //   ベースラインでつなぎのロブ／ドロップを打つたびに強打へ化けてしまう。ネット前の相手の
-    //   足元へ沈めるディップ（V をほとんど溜めずに離す）も同じ理由で除く。
+    //   足元へ沈めるディップ（V を短く押してすぐ離す）も同じ理由で除く。
     rising: (g, c) => {
       if (c.serving || g.input.lob) return false;
-      if (c.spin === 'slice' && c.charge <= DROP.MAX_CHARGE) return false;
-      if (c.spin === 'top' && c.charge <= DIP.MAX_CHARGE && g.dipTarget()) return false; // ディップも同じ
+      if (c.spin === 'slice' && c.hold <= DROP.MAX_HOLD) return false;
+      if (c.spin === 'top' && c.hold <= DIP.MAX_HOLD && g.dipTarget()) return false; // ディップも同じ
       const at = c.contact('rising');
       return risingContact(g.you, at)
         && !naturalStroke(g, 'you', at, g.you, c.charge).smash;
@@ -802,6 +802,9 @@
         // MOTION の球種ごとの振り付け）を切り替えるためだけの表示用の値で、判定には一切使わない。
         spin: 'flat',
         charging: false, chargeTime: 0, swingCharge: 0, // 溜めキー押しっぱなしのテイクバック
+        // 溜めキーを押していた時間(秒)。chargeTime と違い、走っていても増える（上限なし）。
+        // ドロップ／ディップ（「短く押してすぐ離した」1打）の判定に使う。swingHold は離した瞬間の値。
+        holdTime: 0, swingHold: 0,
         // この1振りが実際にボールを捉えたか。update() が「振ったのに届かなかった」を
         // 見分けるために使う（hit() は成功した時点で swing を0にするので、残り時間だけでは
         // 空振りと区別できない。詳細は update() の missSwing() の呼び出し箇所を参照）。
@@ -1414,6 +1417,7 @@
         this.tossBall();
         this.you.charging = true;
         this.you.chargeTime = 0;
+        this.you.holdTime = 0;
         // サーブのスピン（V/C＝トップスピン／スライス）もトスを上げた瞬間に固定する。
         // グラウンドストロークと同じ理由で、当たる瞬間まで押し続けなくてよい。
         this.you.chargeSpin = spin;
@@ -1439,6 +1443,7 @@
         && (this.phase === 'serve' || this.phase === 'fault' || this.phase === 'over')) {
         this.you.charging = true;
         this.you.chargeTime = 0;
+        this.you.holdTime = 0;
         this.you.chargeSpin = spin;
         this.you.chargeStroke = null;
         return true;
@@ -1448,6 +1453,7 @@
       if ((myServe && this.tossActive) || this.phase === 'rally') {
         this.you.charging = true;
         this.you.chargeTime = 0;
+        this.you.holdTime = 0;
         if (this.phase === 'rally') {
           // フォア/バックはテイクバックを始めた瞬間、ボールの仮想延長線（今の速度のまま
           // 届いたときの左右関係）と自分の位置関係で決め、溜めている間は変えない。
@@ -1473,6 +1479,7 @@
       this.you.swingCharge = myServe
         ? this.serveTimingPower(this.you.chargeTime)
         : clamp(this.you.chargeTime / CHARGE.MAX_TIME, 0, 1);
+      this.you.swingHold = this.you.holdTime;
       // 離した瞬間に「必殺技が乗るか」を確定させる（＝この1振りにだけ乗る）。
       // specialAim() はラリー中「溜めている間」だけ候補を出すので、charging を
       // 落とすより先に聞くこと。回数を減らすのは実際に技が起きたとき（spendSpecial）。
@@ -1733,6 +1740,8 @@
         serving: this.phase === 'serve' && this.servingPlayer() === 'you',
         // いまの溜め量(0〜1)。自動発動なので「どれくらい本気の1打か」を条件に使える技がある。
         charge: clamp(this.you.chargeTime / CHARGE.MAX_TIME, 0, 1),
+        // いま溜めキーを押している時間(秒)。ドロップ／ディップになる1打かを見るのに使う
+        hold: this.you.holdTime,
         // 押しているキーの球種（B=flat / V=top / C=slice。chargeStart() の瞬間に固定）。
         // 「その打ち方でしか成立しない技」の条件に使う。
         spin: this.you.chargeSpin,
@@ -2119,8 +2128,10 @@
         // 離しても chargeRelease() が素通りしていた。溜めだけを0に戻して、打てる場面に
         // 入ったところ（次のサーブ待ち）から改めて溜め直させる。
         this.you.chargeTime = 0;
+        this.you.holdTime = 0;
         return;
       }
+      this.you.holdTime += dt;
       if (myServe) {
         // サーブ中はトス中ずっと（item2 により）静止しているので、移動によるキャップは
         // 掛けない。タイミングのカーブ自体が「早すぎ／遅すぎ」を弱くするので、実経過
@@ -3623,6 +3634,9 @@
       const lob = this.input.lob;
       const aim = this.input.moveX * INPUT_X_TO_WORLD;
       const charge = this.you.swingCharge;
+      // ドロップ／ディップは「短く押してすぐ離した」1打（DROP.MAX_HOLD 参照）。ガイドの
+      // プレビューは押している最中なので、いまの押している時間で見る。
+      const hold = preview ? this.you.holdTime : this.you.swingHold;
       const baseX = aim !== 0 ? aim * SHOT.AIM_X : -signOr(this.you.x, 1) * SHOT.DEFAULT_X;
 
       // 能力値の倍率。打ち方ごとに対応する項目（スマッシュ／ボレー／フォア／バック）が
@@ -3663,11 +3677,11 @@
         };
       }
 
-      // 弱いスライス（Cで溜めずに離す）はドロップショット。深さを溜めで選ぶ通常の
+      // 短く押してすぐ離したスライス（C）はドロップショット。深さを溜めで選ぶ通常の
       // グラウンドストロークとは別枠にして、狙いをネット際へ完全に移す。
       // スピンは chargeStart() の瞬間に固定した値をそのまま使う（hit() が ball.spin に
       // 入れるのと同じ値なので、弾道の計算と実際の飛翔がずれない）。
-      if (!lob && this.you.chargeSpin === 'slice' && charge <= DROP.MAX_CHARGE) {
+      if (!lob && this.you.chargeSpin === 'slice' && hold <= DROP.MAX_HOLD) {
         const dir = aim !== 0 ? Math.sign(aim) : -signOr(this.you.x, 1);
         // 相手が読み負けた1本だけ出足が遅れる（DROP.MISREAD_T 参照）。抽選は1球に1回で、
         // ダブルスでも読むのは相手の主力（cpu）の能力値で代表させる。プレビューでは引かない。
@@ -3684,11 +3698,11 @@
         };
       }
 
-      // 弱いトップスピン（Vで溜めずに離す）は、相手がネットに詰めているときだけディップ
+      // 短く押してすぐ離したトップスピン（V）は、相手がネットに詰めているときだけディップ
       // （足元へ沈める球）。狙いは相手の立ち位置が基準で、←→ はそこからずらすだけ。
       // スピンは 'top' のまま（弾道もバウンドも普通のトップスピン）で、球種の性格づけ
       // （SPIN.GROUND の T_MULT・余裕の増減）は hit() 側で掛けない（shot.dip）。
-      const dipFoe = !lob && this.you.chargeSpin === 'top' && charge <= DIP.MAX_CHARGE
+      const dipFoe = !lob && this.you.chargeSpin === 'top' && hold <= DIP.MAX_HOLD
         ? this.dipTarget() : null;
       if (dipFoe) {
         const short = spread(DIP.SHORT_MIN, DIP.SHORT_MAX);
@@ -3957,7 +3971,7 @@
             z: zDir * lerp(HAWK.Z_MIN, HAWK.Z_MAX, charge),
           },
           flight: lerp(SHOT.TAP_T, SHOT.CHARGE_T, charge) * ground * HAWK.T_MULT,
-          // 球種は押したキー（B/V/C）のまま。溜めずに離したスライスでもドロップには
+          // 球種は押したキー（B/V/C）のまま。短く押してすぐ離したスライスでもドロップには
           // ならない（ドロップの分岐より手前で返しているため）＝ライン際を突く技になる。
           // AI には押したキーが無いので、通常の返球と同じ aiSpin() で混ぜる。
           spin: who === 'you' ? this.you.chargeSpin : aiSpin(false, 0, false, 0, this.actor(who).spinPref.stroke),
